@@ -1,0 +1,7 @@
+interface:
+  display_name: "Project Insight"
+  short_description: "Analyze and document software projects"
+  default_prompt: "Use $project-insight to analyze the current project."
+
+policy:
+  allow_implicit_invocation: false

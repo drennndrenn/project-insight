@@ -1,0 +1,7 @@
+# Analysis procedure
+
+1. Validate options before project inspection. Resolve paths and Git arguments before evidence collection. Help and version skip project discovery. List reads the index, known evidence fingerprints and Git metadata only.
+2. Use explicit active project context when available. Otherwise identify the containing Git root or use the non-Git active project directory. Monorepo scopes retain the project-level destination. A nested repository or adjacent project has its own boundary. Read applicable trusted AGENTS.md from the root through inspected directories before inspecting them.
+3. Inventory relevant entry points, dependencies, workspace declarations, CI and deployment descriptors, docs, tests and application folders. Use targeted enumeration such as rg with exclusions. Inspect relevant hidden configs intentionally. For scoped requests read necessary dependencies outside scope only within the workspace and identify them as external to scope. Apply explicit exclusions to all reads and fingerprints.
+4. Follow actual registration and launch paths through implementation. Cross-check config, imports, call sites, branches, persistence and failures. Share discovery and evidence across sections. Record partial inspection boundaries. Use the [report template](../assets/templates/report.md) where applicable.
+5. Validate facts, references, links, diagrams and secret handling before saving. Compare read-only Git status or scoped hashes before and after to confirm application files stayed untouched.
