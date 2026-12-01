@@ -3,15 +3,19 @@
 import base64
 from datetime import datetime, timezone
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
+import struct
 import tempfile
 import uuid
 from xml.etree import ElementTree
+import zlib
+from urllib.parse import quote
 
 from command import VERSION, path_parts
 from workspace import (
-    EVIDENCE, INDEX, MANIFEST, OWNER, digest, file_digest, freshness, json_bytes, linked,
+    INDEX, MANIFEST, OWNER, digest, file_digest, freshness, json_bytes,
     read_json, safe_join, secret_guard, source_path,
 )
 
@@ -39,14 +43,44 @@ def xml(blob):
         raise ValueError("Diagram XML is malformed.") from error
 
 
+def validate_png(blob):
+    if not blob.startswith(PNG_MAGIC):
+        raise ValueError("Invalid rendered PNG signature.")
+    offset, pixels = len(PNG_MAGIC), 0
+    image = zlib.decompressobj()
+    while offset + 12 <= len(blob):
+        size, kind = struct.unpack_from(">I4s", blob, offset)
+        stop = offset + 12 + size
+        if stop > len(blob):
+            break
+        data = blob[offset + 8:stop - 4]
+        if zlib.crc32(kind + data) != struct.unpack_from(">I", blob, stop - 4)[0]:
+            break
+        if offset == len(PNG_MAGIC):
+            if kind != b"IHDR" or size != 13 or not all(struct.unpack_from(">II", data)):
+                break
+        if kind == b"IDAT":
+            try:
+                while data:
+                    pixels += len(image.decompress(data, 1024 * 1024))
+                    if pixels > 128 * 1024 * 1024 or image.unused_data:
+                        raise ValueError("Invalid or oversized rendered PNG image data.")
+                    data = image.unconsumed_tail
+            except zlib.error as error:
+                raise ValueError("Invalid rendered PNG compression.") from error
+        if kind == b"IEND" and size == 0 and stop == len(blob) and pixels and image.eof:
+            return
+        offset = stop
+    raise ValueError("Invalid or empty rendered PNG data.")
+
+
 def artifact_blob(relative, content, mode):
     suffix = Path(relative).suffix
     if suffix == ".png":
         if not isinstance(content, dict) or set(content) != {"base64"} or not isinstance(content["base64"], str):
             raise ValueError("PNG artifacts require a base64 object.")
         blob = base64.b64decode(content["base64"], validate=True)
-        if not blob.startswith(PNG_MAGIC) or blob[12:16] != b"IHDR" or not blob.endswith(b"IEND\xaeB\x60\x82"):
-            raise ValueError("Invalid rendered PNG data.")
+        validate_png(blob)
         return blob
     if not isinstance(content, str) or not content.strip():
         raise ValueError(f"Artifact {relative} needs nonempty text.")
@@ -84,33 +118,63 @@ def artifact_blob(relative, content, mode):
     return blob
 
 
+def variants(diagram, artifacts):
+    yield diagram
+    primary, fallback = diagram["requested"], diagram["fallback"]
+    if primary not in artifacts and fallback not in artifacts:
+        return
+    stem, suffix = posixpath.splitext(primary)
+    parts = {match.group(1) for path in artifacts
+             if (match := re.fullmatch(re.escape(stem) + r"-([2-9]|[1-9]\d+)\.(?:"
+                                       + re.escape(suffix[1:]) + (r"|mmd" if fallback else "") + ")", path))}
+    for number in sorted(parts, key=int):
+        yield {**diagram, "requested": f"{stem}-{number}{suffix}",
+               "fallback": f"{stem}-{number}.mmd" if fallback else None}
+
+
 def eligible(plan, artifacts, mode):
     if not isinstance(artifacts, dict):
         raise ValueError("artifacts must map planned relative paths to content.")
     ownership = {}
-    omissions = []
+    omissions, rendering, links = [], {}, {}
     for section, paths in plan.items():
         if paths["report"]:
-            ownership[paths["report"]] = section
+            ownership[paths["report"]] = paths
             if paths["report"] not in artifacts:
                 raise ValueError(f"Missing requested report {paths['report']}.")
         if mode == "diagram" and not paths["diagrams"]:
             omissions.append(f"{section}: no diagram route for this selection.")
-        for variant in paths["diagrams"]:
+        for variant in (part for diagram in paths["diagrams"] for part in variants(diagram, artifacts)):
             requested, fallback = variant["requested"], variant["fallback"]
-            ownership[requested] = section
+            ownership[requested] = paths
             if fallback:
-                ownership[fallback] = section
-                if fallback in artifacts and requested in artifacts:
+                ownership[fallback] = paths
+                if fallback in artifacts and requested in artifacts and not variant["keep_source"]:
                     raise ValueError(f"Use either the rendered diagram or its fallback for {requested}.")
-            if requested not in artifacts:
+                if requested in artifacts and variant["keep_source"] and fallback not in artifacts:
+                    raise ValueError(f"--keep-source needs the Mermaid source {fallback}.")
+            actual = requested if requested in artifacts else fallback if fallback in artifacts else None
+            status = "omitted"
+            if actual == requested:
+                status = ("rendered" if fallback else
+                          "editable" if requested.endswith(".drawio") else "source only")
+            else:
                 if fallback in artifacts:
+                    status = "fallback"
                     omissions.append(f"{requested}: rendering was not completed. Mermaid source was retained at {fallback}.")
                 else:
                     omissions.append(f"{requested}: no diagram was generated. See the analysis limitations.")
+            rendering[requested] = {
+                "component": paths["component"], "requested_format": Path(requested).suffix[1:].replace("mmd", "mermaid"),
+                "actual_format": Path(actual).suffix[1:].replace("mmd", "mermaid") if actual else None,
+                "status": status, "path": actual,
+                "source": fallback if fallback in artifacts else None,
+            }
+            if paths["report"] and actual:
+                links.setdefault(paths["report"], []).append(actual)
     if artifacts.keys() - ownership.keys():
         raise ValueError("The payload includes artifacts outside the resolved command routes.")
-    return ownership, omissions
+    return ownership, omissions, rendering, links
 
 
 def evidence_records(raw, run, artifacts, root, output, options, pins, head):
@@ -170,17 +234,20 @@ def evidence_records(raw, run, artifacts, root, output, options, pins, head):
     return records, hashes
 
 
-def index_bytes(project, timestamp, options, files, statuses, notes):
-    from urllib.parse import quote
-
+def index_bytes(project, timestamp, options, files, statuses, notes, components=(), classification="unknown"):
     name = project.replace("\n", " ").replace("\r", " ")
     pieces = [f"# {name}", "", f"Last generated **{timestamp}**", "",
-              f"Latest analysis scope **{options['scope']}**", "", "## Available documentation", "",
-              "| Document | Scope | Verification and freshness |", "| --- | --- | --- |"]
+              f"Latest analysis scope **{options['scope']}**", "", f"Classification **{classification}**",
+              "", "## Components", ""]
+    for item in components:
+        pieces.append(f"- {item['name']} ({item['kind']}) — `{item['path']}`")
+    pieces.extend(["", "## Available documentation", "",
+                   "| Document | Scope | Verification and freshness |", "| --- | --- | --- |"])
     for rel, status in sorted(statuses.items()):
         scope = files[rel].get("profile", {}).get("scope", ".")
         label = rel.replace("|", r"\|").replace("[", r"\[").replace("]", r"\]")
-        pieces.append(f"| [{label}]({quote(rel, safe='/')}) | {scope} | {status} |")
+        document = label if status == "missing" else f"[{label}]({quote(rel, safe='/')})"
+        pieces.append(f"| {document} | {scope} | {status} |")
     if not statuses:
         pieces.append("| None generated | | |")
     if notes:
@@ -237,12 +304,17 @@ def apply_output(output, changes, originals, manifest_original, run):
             current = target.read_bytes() if target.is_file() else None
             if current != prior or (target.exists() and current is None):
                 raise ValueError(f"Output changed during this run: {relative}.")
-            replace_atomic(target, data)
+            if data is None:
+                target.unlink()
+            else:
+                replace_atomic(target, data)
             written.append((relative, prior))
     except (OSError, ValueError):
         for relative, prior in reversed(written):
             target = safe_join(output, relative)
-            if target.is_file() and file_digest(target) == digest(changes[relative]):
+            change = changes[relative]
+            if ((change is None and not target.exists()) or
+                    (change is not None and target.is_file() and file_digest(target) == digest(change))):
                 if prior is None:
                     target.unlink()
                 else:
@@ -260,19 +332,23 @@ def publish(payload, context):
     manifest, current_files = context["inventory"]()
     files = {key: dict(value) for key, value in current_files.items()}
     raw = payload.get("artifacts", {})
-    ownership, omissions = eligible(plan, raw, mode)
-    limitations = list_strings(payload.get("limitations", []), "limitations") + omissions
+    ownership, omissions, rendering, links = eligible(plan, raw, mode)
+    limitations = list_strings(payload.get("limitations", []), "limitations") + context["limitations"] + omissions
     questions = list_strings(payload.get("questions", []), "questions")
     if not raw and not limitations:
         raise ValueError("Provide requested artifacts or explain the limitation.")
     verdicts = payload.get("verification", {})
     if not isinstance(verdicts, dict) or any(verdict not in VERDICTS for verdict in verdicts.values()):
         raise ValueError("Verification verdicts must be verified, stale, or inconclusive.")
-    if verdicts and "verify" not in plan:
+    verify_components = {route["component"] for route in plan.values() if route["section"] == "verify"}
+    if verdicts and not verify_components:
         raise ValueError("Only --verify can supply verification verdicts.")
     for relative, verdict in verdicts.items():
         if relative not in files or files[relative]["section"] == "metadata":
             raise ValueError("Verification may reference only previously managed reports or diagrams.")
+        if (options["scope"] != "." and files[relative].get("component") is not None
+                and files[relative]["component"] not in verify_components):
+            raise ValueError("Verification is limited to the selected components.")
         target = safe_join(output, relative)
         if verdict == "verified" and (
             not target.is_file() or file_digest(target) != files[relative]["digest"]
@@ -281,18 +357,44 @@ def publish(payload, context):
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     run = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
     records, hashes = evidence_records(
-        payload.get("evidence", []), run, raw, root, output, options, context["pins"], state["revision"],
+        payload.get("evidence", []), run, raw, root, output, options,
+        [*context["pins"], *(entry["revision"] for entry in context["component_git"].values())],
+        state["revision"],
     )
     changes = {relative: artifact_blob(relative, content, mode) for relative, content in raw.items()}
+    fallback_to_primary = {detail["path"]: requested for requested, detail in rendering.items()
+                           if detail["status"] == "fallback"}
+    for report, diagram_paths in links.items():
+        additions = []
+        body = raw[report]
+        for diagram in diagram_paths:
+            location = quote(posixpath.relpath(diagram, str(PurePosixPath(report).parent)), safe="/")
+            label = PurePosixPath(diagram).stem.replace("-", " ").capitalize()
+            image = "!" if diagram.endswith((".png", ".svg")) else ""
+            if diagram in fallback_to_primary:
+                primary = quote(posixpath.relpath(fallback_to_primary[diagram], str(PurePosixPath(report).parent)), safe="/")
+                body = re.sub(r"!?\[([^\]\n]*)\]\(" + re.escape(primary) + r"\)",
+                              lambda match: f"[{match[1]}]({location})", body)
+            if f"]({location})" not in body:
+                additions.append(f"{image}[{label}]({location})")
+        if additions:
+            body += "\n\n## Diagrams\n\n" + "\n\n".join(additions) + "\n"
+        changes[report] = body.encode()
     originals = {relative: managed_prior(output, files, relative) for relative in changes}
-    for key in (INDEX, EVIDENCE):
-        originals[key] = managed_prior(output, files, key)
-    old_evidence = []
-    if originals[EVIDENCE] is not None:
-        registry = read_json(safe_join(output, EVIDENCE))
+    originals[INDEX] = managed_prior(output, files, INDEX)
+    evidence_by_file = {}
+    for record in records:
+        by_registry = {}
+        for relative in record["artifacts"]:
+            by_registry.setdefault(ownership[relative]["evidence_path"], []).append(relative)
+        for registry, paths in by_registry.items():
+            evidence_by_file.setdefault(registry, []).append({**record, "artifacts": paths})
+    for relative, additions in evidence_by_file.items():
+        originals[relative] = managed_prior(output, files, relative)
+        registry = read_json(safe_join(output, relative)) if originals[relative] is not None else {"entries": []}
         if not isinstance(registry, dict) or not isinstance(registry.get("entries"), list):
             raise ValueError("The existing evidence registry is invalid.")
-        old_evidence = registry["entries"]
+        evidence_by_file[relative] = json_bytes({"schema": 1, "entries": registry["entries"] + additions})
     for relative, verdict in verdicts.items():
         files[relative]["verification"] = verdict
         files[relative]["verified_at"] = stamp
@@ -302,43 +404,102 @@ def publish(payload, context):
                 if not source.is_file():
                     raise ValueError("A report with missing source citations cannot be marked verified.")
                 files[relative]["sources"][locator] = file_digest(source)
-            files[relative]["git"] = state
+            files[relative]["git"] = context["component_git"].get(files[relative].get("component"), state)
     profile = {key: options[key] for key in ("audience", "depth", "scope", "language", "format")}
     for relative, blob in changes.items():
+        route = ownership[relative]
+        component = route["component"]
         files[relative] = {
-            "section": ownership[relative], "timestamp": stamp, "run": run,
-            "digest": digest(blob), "profile": profile, "git": state, "sources": hashes[relative],
+            "section": route["section"], "component": component, "timestamp": stamp, "run": run,
+            "digest": digest(blob), "profile": profile, "git": context["component_git"].get(component, state),
+            "sources": hashes[relative], "evidence": route["evidence_path"],
             "verification": "generated; verification pending",
         }
         if not relative.endswith(".md"):
             suffix = Path(relative).suffix[1:]
             files[relative]["artifact_format"] = "mermaid" if suffix == "mmd" else suffix
-        if ownership[relative] == "trace":
+        if route["section"] == "trace":
             files[relative]["subject"] = options["trace"]
-    statuses = freshness(root, output, current_files, state, options.get("exclude", []))
+    old_rendering = manifest.get("diagram_rendering", {})
+    for requested, entry in rendering.items():
+        actual, source, status = entry["path"], entry["source"], entry["status"]
+        if actual:
+            files[actual]["rendering_status"] = status
+            files[actual]["requested_format"] = entry["requested_format"]
+        if source and source != actual:
+            files[source]["rendering_status"] = "source retained"
+            files[source]["requested_format"] = entry["requested_format"]
+        prior_source = old_rendering.get(requested, {}).get("source")
+        retired = prior_source if status == "rendered" and not source else requested if status == "fallback" else None
+        if not retired or retired in changes or retired not in files:
+            continue
+        previous = files[retired]
+        expected = {"fallback", "source retained"} if retired == prior_source else {"rendered"}
+        if previous.get("rendering_status") not in expected or previous.get("component") != entry["component"]:
+            continue
+        try:
+            prior = managed_prior(output, files, retired)
+        except ValueError:
+            limitations.append(f"Previous diagram {retired} has manual edits and was preserved.")
+            continue
+        if prior is not None:
+            originals[retired] = prior
+            changes[retired] = None
+        del files[retired]
+    statuses = freshness(root, output, current_files, state, options.get("exclude", []),
+                         component_git=context["component_git"], legacy_system=context["legacy_system"])
     for relative, verdict in verdicts.items():
-        if statuses[relative] not in {"missing", "manually changed"}:
+        if statuses[relative] not in {"missing", "manually changed", "legacy layout"}:
             statuses[relative] = verdict
     for relative in changes:
-        statuses[relative] = files[relative]["verification"]
+        if relative in files:
+            statuses[relative] = files[relative]["verification"]
+        else:
+            statuses.pop(relative, None)
     project = payload.get("project_name", manifest.get("project_name", root.name))
     if not isinstance(project, str) or not project.strip():
         raise ValueError("Provide a nonempty project name.")
-    changes[INDEX] = index_bytes(project, stamp, options, files, statuses, limitations)
-    changes[EVIDENCE] = json_bytes({"schema": 1, "entries": old_evidence + records})
-    for key in (INDEX, EVIDENCE):
+    manual = manifest.get("manual_artifacts", {})
+    for relative, item in manual.items():
+        path = safe_join(output, relative)
+        statuses[relative] = ("missing" if not path.is_file() else "migrated manual (protected)"
+                              if file_digest(path) == item["digest"] else "manually changed")
+    prior_components = {component["id"]: component for component in manifest.get("components", [])}
+    generated = {route["component"] for path, route in ownership.items() if path in raw}
+    system_members = set(context["component_plans"].get("system", {}).get("members", []))
+    components = []
+    for item in context["components"]:
+        previous = prior_components.get(item["id"], {})
+        components.append({
+            **item, "git": context["component_git"].get(item["id"]),
+            "generation_timestamp": stamp if item["id"] in generated or (
+                "system" in generated and item["id"] in system_members
+            ) else previous.get("generation_timestamp"),
+        })
+    changes[INDEX] = index_bytes(project, stamp, options, {**files, **manual}, statuses, limitations,
+                                 components, context["classification"])
+    changes.update(evidence_by_file)
+    for key in (INDEX, *evidence_by_file):
         files[key] = {"section": "metadata", "timestamp": stamp, "run": run, "digest": digest(changes[key])}
     manifest_next = {
-        "owner": OWNER, "skill_version": VERSION, "project_name": project,
-        "generation_timestamp": stamp, "invoked_command": payload["command"],
-        "selected_analysis_options": list(plan), "audience": options["audience"],
+        **manifest, "owner": OWNER, "skill_version": VERSION, "project_name": project,
+        "workspace": {"name": project, "root": "."}, "classification": context["classification"],
+        "components": components, "legacy_outputs": context["legacy_outputs"],
+        "legacy_system": context["legacy_system"],
+        "generation_timestamp": stamp, "invoked_command": (
+            payload["command"].replace(options["workspace"], "<workspace>")
+            if options.get("workspace") else payload["command"]
+        ),
+        "selected_analysis_options": list(dict.fromkeys(route["section"] for route in plan.values())),
+        "audience": options["audience"],
         "depth": options["depth"], "language": options["language"], "output_mode": mode,
-        "diagram_format": options["format"], "analysis_scope": options["scope"],
+        "diagram_format": options["format"], "diagram_rendering": {**old_rendering, **rendering},
+        "analysis_scope": options["scope"],
         "git_revision": state["revision"], "working_tree_contains_changes": context["working_tree_dirty"],
-        "generated_paths": sorted([*files, MANIFEST]), "run": run, "files": files,
+        "generated_paths": sorted([*files, *manual, MANIFEST]), "run": run, "files": files,
         "verification_status": statuses, "known_limitations": limitations, "unresolved_questions": questions,
     }
     changes[MANIFEST] = json_bytes(manifest_next)
-    for relative in (INDEX, EVIDENCE, MANIFEST):
+    for relative in (INDEX, *evidence_by_file, MANIFEST):
         secret_guard(changes[relative].decode())
     return changes, originals, run, limitations

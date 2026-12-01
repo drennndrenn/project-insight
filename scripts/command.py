@@ -4,7 +4,7 @@ import re
 import unicodedata
 from pathlib import PureWindowsPath
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SKILL = "$project-insight"
 EXAMPLE = '$project-insight --data --type=dfd --level=1'
 STANDARD = dict(zip(
@@ -35,14 +35,14 @@ TYPES = {
     "user-interaction": "users",
 }
 MODES = {"text", "diagram", "both", "table"}
-SPECIAL = {"help", "version", "list"}
+SPECIAL = {"help", "version", "list", "migrate"}
 ENUMS = {
     "format": "mermaid drawio svg png", "audience": "developer client academic management handover",
     "depth": "basic standard deep", "direction": "TB LR BT RL",
 }
-VALUES = set(ENUMS) | {"type", "level", "scope", "focus", "exclude", "language", "output", "trace", "compare"}
+VALUES = set(ENUMS) | {"type", "level", "scope", "focus", "exclude", "language", "output", "trace", "compare", "workspace"}
 FLAGS = set(STANDARD) | (set(ADVANCED) - {"compare"}) | MODES | SPECIAL | {
-    "all", "refresh", "no-save", "evidence",
+    "all", "refresh", "no-save", "evidence", "keep-source", "dry-run",
 }
 REVISIONS = re.compile(r"[A-Za-z0-9@_][A-Za-z0-9@_./~^{}-]*\Z")
 RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in "123456789¹²³"}
@@ -131,21 +131,28 @@ def parse(command):
             options[key] = value
     specials = sorted(SPECIAL & options.keys())
     if specials:
-        allowed = {"list", "output"} if specials == ["list"] else set(specials[:1])
+        allowed = {
+            "list": {"list", "output", "workspace"},
+            "migrate": {"migrate", "dry-run", "output", "workspace"},
+        }.get(specials[0], set(specials[:1]))
         if options.keys() - allowed:
-            raise ValueError("--help and --version stand alone. --list accepts only --output.")
+            raise ValueError("--help and --version stand alone. --list accepts --output and --workspace. --migrate also accepts --dry-run.")
         if "output" in options:
             options["output"] = "/".join(path_parts(options["output"]))
         return {"special": specials[0], "options": options}
+    if options.get("dry-run"):
+        raise ValueError("--dry-run requires --migrate.")
     modes = MODES & options.keys()
     if len(modes) > 1:
         raise ValueError("Use one output mode: --text, --diagram, --both, or --table.")
     mode = next(iter(modes), "both")
-    if mode in {"text", "table"} and {"format", "type", "level", "direction"} & options.keys():
+    if mode in {"text", "table"} and {"format", "type", "level", "direction", "keep-source"} & options.keys():
         raise ValueError("Diagram options require --both or --diagram. Or omit the diagram options.")
     for key, allowed in ENUMS.items():
         if key in options and options[key] not in allowed.split():
             raise ValueError(f"--{key} must be one of {allowed}.")
+    if options.get("keep-source") and options.get("format", "png") not in {"png", "svg"}:
+        raise ValueError("--keep-source requires PNG or SVG output.")
     for key in ("scope", "output"):
         if key in options:
             options[key] = "/".join(path_parts(options[key], dot=key == "scope")) or "."
@@ -179,7 +186,7 @@ def parse(command):
         raise ValueError(f"--type={kind} requires a compatible analysis: {TYPES[kind]}.")
     options.update(
         audience=options.get("audience", "developer"), depth=options.get("depth", "standard"),
-        format=options.get("format", "mermaid"), direction=options.get("direction", "TB"),
+        format=options.get("format", "png"), direction=options.get("direction", "TB"),
         language=options.get("language", "English"), scope=options.get("scope", "."),
         output=options.get("output", "project-insight"),
     )
@@ -235,6 +242,7 @@ def routes(parsed, inventory):
                 fmt = options["format"]
                 ext = "mmd" if fmt == "mermaid" else fmt
                 diagrams.append({"requested": f"{base}/{name}.{ext}",
-                                 "fallback": f"{base}/{name}.mmd" if fmt in {"svg", "png"} else None})
+                                 "fallback": f"{base}/{name}.mmd" if fmt in {"svg", "png"} else None,
+                                 "keep_source": bool(options.get("keep-source"))})
         plan[section] = {"report": report if mode != "diagram" else None, "diagrams": diagrams}
     return plan

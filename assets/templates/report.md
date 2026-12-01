@@ -1,8 +1,10 @@
 # {{report_title}}
 
-{{scope_and_findings}}
+{{component_boundary_scope_and_findings}}
 
 {{section_content}}
+
+{{links_to_generated_diagrams}}
 
 ## Evidence
 

@@ -9,67 +9,130 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from artifacts import apply_output, publish
-from command import EXAMPLE, VERSION, parse, routes
+from command import EXAMPLE, VERSION, parse
+from components import describe, legacy_roots, plan_for, targets
 from workspace import (
-    EVIDENCE, EXCLUDED, INDEX, MANIFEST, digest, file_digest, freshness, git_state, inventory,
+    EXCLUDED, MANIFEST, digest, file_digest, freshness, git_state, inventory, json_bytes,
     output_path, revision_pair, safe_join, secret_guard, within, workspace,
 )
 
 
 def resolve(payload, parsed):
     options = parsed["options"]
-    root, repo = workspace(payload.get("cwd"), payload.get("workspace"))
+    sections = set(parsed.get("sections", []))
+    root, repo = workspace(
+        payload.get("cwd"), options.get("workspace", payload.get("workspace")),
+        payload.get("active_workspace"), git_fallback=(payload.get("git_fallback") is True or
+                                                      bool(sections & {"compare", "changes"})),
+    )
     output = output_path(root, {"output": options.get("output", "project-insight")})
     install = Path(__file__).resolve().parents[1]
     if within(install, root) or within(install, output) or within(output, install):
         raise ValueError("Project documentation belongs in the active project, outside the skill installation.")
-    if parsed["special"] == "list":
-        scope = root
-    else:
-        scope = safe_join(root, options["scope"], dot=True)
-        if not scope.exists() and not (set(parsed["sections"]) <= {"compare", "changes"} and parsed["sections"]):
-            raise ValueError("The requested --scope does not exist in the active workspace.")
-        if within(output, scope):
-            raise ValueError("The requested scope is inside the documentation destination.")
-        if any(part.lower() in EXCLUDED for part in scope.relative_to(root).parts):
-            raise ValueError("Choose a source scope outside generated output, caches and repository metadata.")
-        if any((directory / ".git").exists() for directory in (scope, *scope.parents)
-               if directory != root and within(root, directory)):
-            raise ValueError("The requested scope crosses a nested repository boundary.")
-    if "changes" in parsed.get("sections", []) and repo is None:
-        raise ValueError("--changes needs a Git repository.")
-    pins = revision_pair(repo, options["compare"]) if "compare" in options else []
-    return {"root": root, "repo": repo, "output": output, "parsed": parsed, "scope": scope, "pins": pins}
+    scope = safe_join(root, options.get("scope", "."), dot=True)
+    if not scope.exists() and not (sections and sections <= {"compare", "changes"}):
+        raise ValueError("The requested --scope does not exist in the active workspace.")
+    if within(output, scope):
+        raise ValueError("The requested scope is inside the documentation destination.")
+    if any(part.lower() in EXCLUDED for part in scope.relative_to(root).parts):
+        raise ValueError("Choose a source scope outside generated output, caches and repository metadata.")
+    return {"root": root, "repo": repo, "output": output, "parsed": parsed, "scope": scope}
 
 
-def inspect(context):
+def inspect(payload, context):
     root, repo, output = context["root"], context["repo"], context["output"]
-    options = context["parsed"]["options"]
+    parsed, scope = context["parsed"], context["scope"]
+    options, special = parsed["options"], parsed["special"]
     transient = options.get("no-save") and not (options.get("verify") or options.get("refresh"))
     data, files = ({}, {}) if transient else inventory(output)
+    prior = data.get("components", [])
+    if not isinstance(prior, list):
+        raise ValueError("Invalid recorded component inventory.")
+    if special == "list":
+        classification, components = data.get("classification", "unknown"), prior
+    else:
+        classification, components = describe(root, output, payload.get("components"), prior, options.get("exclude", []))
     state = git_state(repo, root, output)
-    return data, files, state
+    component_git, repos, pins = {}, {}, {}
+    for item in components:
+        component_root = safe_join(root, item["path"], dot=True)
+        component_repo = safe_join(root, item["git_root"], dot=True) if item.get("git_root") is not None else None
+        if component_repo and component_root.is_dir() and component_repo.is_dir():
+            repos[item["id"]] = component_repo
+        component_git[item["id"]] = git_state(repos.get(item["id"]), component_root, output)
+    if classification == "frontend-only":
+        if len(component_git) == 1:
+            component_git["system"] = next(iter(component_git.values()))
+        else:
+            component_git["system"] = {
+                "revision": None, "dirty": any(item["dirty"] for item in component_git.values()),
+                "status_fingerprint": digest(json_bytes(component_git)),
+            }
+    limitations = []
+    if classification == "unknown":
+        limitations.append("Workspace classification is uncertain. Documentation follows the identified components.")
+    selected = [] if special else targets(root, scope, components, classification)
+    if not special and not selected:
+        raise ValueError("The scope does not intersect a discovered component. Provide its reviewed component root.")
+    git_sections = set(parsed.get("sections", [])) & {"compare", "changes"}
+    if git_sections:
+        suitable = False
+        for item in selected:
+            member_repos = [(key, repos[key]) for key in item.get("members", [item["id"]]) if key in repos]
+            if not member_repos:
+                item["unavailable_git"] = git_sections
+                limitations.append(f"{item['name']}: selected Git operations require a local repository.")
+                continue
+            suitable = True
+            if "compare" in git_sections:
+                for key, component_repo in member_repos:
+                    pins[key] = revision_pair(component_repo, options["compare"])
+        if not suitable:
+            if payload.get("components") is not None or payload.get("action") == "save":
+                raise ValueError("The requested Git analysis needs a Git repository within the selected workspace.")
+            limitations.append("Complete the workspace census to locate repositories for the requested Git analysis.")
+            selected = []
+    plan, groups = ({}, {}) if special else plan_for(parsed, files, selected)
+    legacy = [] if special == "list" else legacy_roots(root, output, components, discover=special == "migrate")
+    legacy_system = classification not in {"unknown", "frontend-only"} and safe_join(output, "system").is_dir()
+    if legacy_system:
+        limitations.append("Existing system/ documentation is a legacy layout and was preserved.")
+    context.update(
+        git=state, component_git=component_git, components=components, classification=classification,
+        pins=[oid for pair in pins.values() for oid in pair],
+        comparison_commits_by_component=pins, plan=plan, component_plans=groups,
+        legacy_outputs=legacy, legacy_system=legacy_system, limitations=limitations,
+        inventory=lambda: (data, files),
+    )
+    return data, files
 
 
-def response(context, data, files, state):
-    parsed = context["parsed"]
-    options = parsed["options"]
-    statuses = freshness(context["root"], context["output"], files, state, options.get("exclude", []))
-    if any(key in files for key in (INDEX, EVIDENCE)):
-        for key in (INDEX, EVIDENCE):
-            if key in files:
-                path = safe_join(context["output"], key)
-                if not path.is_file():
-                    statuses[key] = "missing"
-                else:
-                    statuses[key] = "metadata" if file_digest(path) == files[key]["digest"] else "manually changed"
+def response(context, data, files):
+    parsed, output = context["parsed"], context["output"]
+    statuses = freshness(context["root"], output, files, context["git"], parsed["options"].get("exclude", []),
+                         component_git=context["component_git"], legacy_system=context["legacy_system"])
+    for key, meta in files.items():
+        if meta["section"] == "metadata":
+            path = safe_join(output, key)
+            statuses[key] = ("missing" if not path.is_file() else
+                             "metadata" if file_digest(path) == meta["digest"] else "manually changed")
+    for key, meta in data.get("manual_artifacts", {}).items():
+        path = safe_join(output, key)
+        statuses[key] = ("missing" if not path.is_file() else
+                         "migrated manual (protected)" if file_digest(path) == meta["digest"] else "manually changed")
+    if data:
         statuses[MANIFEST] = "metadata"
+    comparisons = context["comparison_commits_by_component"]
     return {
         "workspace": str(context["root"]), "scope_path": str(context["scope"]),
         "git_root": str(context["repo"]) if context["repo"] else None,
-        "output_path": str(context["output"]), "comparison_commits": context["pins"],
-        "git": state, "inventory": statuses, "previous_run": data.get("run"),
-        "plan": None if parsed["special"] else routes(parsed, files),
+        "output_path": str(output), "comparison_commits": next(iter(comparisons.values())) if len(comparisons) == 1 else [],
+        "comparison_commits_by_component": comparisons,
+        "git": context["git"], "component_git": context["component_git"],
+        "components": context["components"], "classification": context["classification"],
+        "legacy_outputs": context["legacy_outputs"], "legacy_system": context["legacy_system"],
+        "limitations": context["limitations"], "inventory": statuses, "previous_run": data.get("run"),
+        "plan": None if parsed["special"] else context["plan"], "component_plans": context["component_plans"],
     }
 
 
@@ -83,18 +146,18 @@ def save(payload, context):
         raise ValueError("This destination is locked by another Project Insight save. Retry after it completes.") from None
     try:
         os.close(fd)
-        data, files, state = inspect(context)
-        context.update(
-            git=state, plan=routes(context["parsed"], files),
-            inventory=lambda: (data, files),
-            working_tree_dirty=git_state(context["repo"], context["root"])["dirty"],
-        )
+        data, files = inspect(payload, context)
+        if context["parsed"]["special"] == "migrate":
+            from local_migration import migrate
+            return migrate(context, data, files, False)
+        context["working_tree_dirty"] = git_state(context["repo"], context["root"])["dirty"]
         manifest = safe_join(output, MANIFEST)
         prior = manifest.read_bytes() if data else None
         changes, originals, run, limitations = publish(payload, context)
         archive = apply_output(output, changes, originals, prior, run)
         return {"workspace": str(context["root"]), "output_path": str(output),
-                "written": sorted(changes), "archived": archive, "limitations": limitations}
+                "written": sorted(key for key, value in changes.items() if value is not None),
+                "archived": archive, "limitations": limitations}
     finally:
         lock.unlink(missing_ok=True)
 
@@ -113,12 +176,15 @@ def dispatch(payload):
         if action == "save":
             raise ValueError("Informational commands never save documentation.")
         return {"version": VERSION, **parsed}
-    if action == "save" and (parsed["special"] or parsed["options"].get("no-save")):
+    if action == "save" and (parsed["special"] == "list" or parsed["options"].get("no-save")):
         raise ValueError("This invocation does not save documentation.")
     context = resolve(payload, parsed)
+    if parsed["special"] == "migrate" and (action == "resolve" or parsed["options"].get("dry-run")):
+        from local_migration import migrate
+        return migrate(context, *inspect(payload, context), True)
     if action == "save":
         return save(payload, context)
-    return response(context, *inspect(context))
+    return response(context, *inspect(payload, context))
 
 
 def main():

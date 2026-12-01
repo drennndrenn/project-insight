@@ -1,12 +1,15 @@
 """Deterministic helper checks. These do not evaluate Codex's prose."""
 
+import base64
 import json
 from pathlib import Path
 import shutil
 import subprocess
+import struct
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import zlib
 
 sys.dont_write_bytecode = True
 
@@ -28,6 +31,15 @@ DRAWIO = (
 )
 
 
+def png_fixture():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    blob = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\0\xff\xaa\x11\xaa\xff\xff")) + chunk(b"IEND", b""))
+    return {"base64": base64.b64encode(blob).decode()}
+
+
 class Syntax(unittest.TestCase):
     def test_default_and_full_catalog(self):
         self.assertEqual(parse("$project-insight")["sections"], DEFAULT)
@@ -47,7 +59,7 @@ class Syntax(unittest.TestCase):
             route = routes(parse(f"$project-insight --{selectors.split()[0]} --diagram --type={kind}"), {})
             self.assertTrue(next(iter(route.values()))["diagrams"], kind)
         c4 = routes(parse("$project-insight --architecture --type=c4 --level=1"), {})
-        self.assertEqual(c4["architecture"]["diagrams"][0]["requested"], "diagrams/system-context.mmd")
+        self.assertEqual(c4["architecture"]["diagrams"][0]["requested"], "diagrams/system-context.png")
 
     def test_invalid_options_fail_before_workspace_access(self):
         invalid = [
@@ -95,7 +107,7 @@ class Files(unittest.TestCase):
     def test_route_and_save_default(self):
         plan = self.call("resolve")["plan"]
         artifacts = {item["report"]: DOC for item in plan.values()}
-        artifacts.update({path["requested"]: GRAPH for item in plan.values()
+        artifacts.update({path["requested"]: png_fixture() for item in plan.values()
                           for path in item["diagrams"]})
         saved = self.generate("", artifacts)
         self.assertEqual(set(saved["written"]) - set(artifacts),
@@ -142,9 +154,13 @@ class Files(unittest.TestCase):
         self.generate("--tools --table", {TOOLS: "| Tool | Use |\n| --- | --- |\n| Python | Runtime |\n"})
         with self.assertRaisesRegex(ValueError, "Mermaid blocks"):
             self.generate("--data --text", {REPORT: "# Text\n\x60\x60\x60mermaid\n" + GRAPH})
-        result = self.generate("--data --format=png", {REPORT: DOC, MERMAID: GRAPH})
+        result = self.generate("--data --format=png", {
+            REPORT: DOC + "![Diagram](../diagrams/data-flow.png)\n", MERMAID: GRAPH,
+        })
         self.assertTrue(any("rendering was not completed" in item for item in result["limitations"]))
         self.assertFalse((self.output / "diagrams/data-flow.png").exists())
+        self.assertIn("[Diagram](../diagrams/data-flow.mmd)", (self.output / REPORT).read_text())
+        self.assertNotIn("data-flow.png", (self.output / REPORT).read_text())
         plan = self.call("resolve", "--architecture --data --tools --text")["plan"]
         self.assertTrue(all(not item["diagrams"] for item in plan.values()))
 
@@ -204,13 +220,14 @@ class Files(unittest.TestCase):
 
     def test_verification_records_stale_without_rewriting(self):
         self.generate("--data", {REPORT: DOC, MERMAID: GRAPH})
+        original = (self.output / REPORT).read_bytes()
         self.source.write_text("def intake(title):\n    return None\n", encoding="utf-8")
         result = self.call("resolve", "--list")
         self.assertEqual(result["inventory"][REPORT], "potentially outdated")
         report = "reports/verification.md"
         self.generate("--verify", {report: "# Verification\nThe old output is stale.\n"},
                       verification={REPORT: "stale", MERMAID: "stale"})
-        self.assertEqual((self.output / REPORT).read_bytes(), DOC.encode())
+        self.assertEqual((self.output / REPORT).read_bytes(), original)
         self.assertEqual((self.output / MERMAID).read_bytes(), GRAPH.encode())
         manifest = json.loads((self.output / "manifest.json").read_text())
         self.assertEqual(manifest["verification_status"][REPORT], "stale")
@@ -243,6 +260,148 @@ class Files(unittest.TestCase):
         manifest = json.loads((self.output / "manifest.json").read_text())
         self.assertTrue(manifest["working_tree_contains_changes"])
         self.assertEqual(manifest["git_revision"], head)
+
+
+class ComponentWorkspace(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "workspace"
+        self.root.mkdir()
+        self.output = self.root / "project-insight"
+        self.components = []
+        self.source = {}
+
+    def component(self, folder, kind, name=None):
+        directory = self.root / folder
+        directory.mkdir(parents=True, exist_ok=True)
+        text = {
+            "frontend": "export const tasks = () => fetch('/api/tasks');\n",
+            "backend": "routes = {'GET /api/tasks': lambda: {'tasks': []}}\n",
+            "shared": "def normalize(value): return value.strip()\n",
+            "full-stack": "routes = {'GET /': lambda: '<main>Tasks</main>', 'GET /api/tasks': lambda: []}\n",
+        }[kind]
+        source = directory / ("entry.js" if kind == "frontend" else "entry.py")
+        source.write_text(text, encoding="utf-8")
+        self.source[source] = source.read_bytes()
+        self.components.append({"name": name or directory.name, "path": folder, "kind": kind,
+                                "evidence": [source.relative_to(self.root).as_posix()]})
+        return directory
+
+    def call(self, action, args="", **options):
+        return dispatch({"action": action, "command": f"$project-insight {args}",
+                         "cwd": str(self.root), "components": self.components, **options})
+
+    def generated(self, args, **context):
+        planned = self.call("resolve", args, **context)
+        artifacts = {}
+        for route in planned["plan"].values():
+            if route["report"]:
+                artifacts[route["report"]] = "# Dispatch\nThe client requests tasks from the service.\n"
+            for variant in route["diagrams"]:
+                rel = variant["requested"]
+                artifacts[rel] = {
+                    ".png": png_fixture(), ".mmd": GRAPH, ".drawio": DRAWIO,
+                    ".svg": '<svg xmlns="http://www.w3.org/2000/svg"><text x="4" y="15">Tasks</text></svg>',
+                }[Path(rel).suffix]
+                if variant["keep_source"]:
+                    artifacts[variant["fallback"]] = GRAPH
+        report = self.call("save", args, artifacts=artifacts, evidence=[
+            {"claim": "The component entry point implements its declared responsibility.",
+             "status": "VERIFIED", "path": item["evidence"][0], "artifacts": list(artifacts)}
+            for item in self.components
+        ], **context)
+        self.assertTrue(all((Path(report["output_path"]) / relative).is_file() for relative in report["written"]))
+        self.assertEqual({path: path.read_bytes() for path in self.source}, self.source)
+        return planned, report
+
+    def test_frontend_only_workspace_has_one_system_view(self):
+        self.component("apps/portal", "frontend")
+        self.component("apps/admin", "frontend")
+        self.component("packages/common", "shared")
+        planned, saved = self.generated("--architecture --data")
+        self.assertEqual(planned["classification"], "frontend-only")
+        self.assertEqual(set(planned["component_plans"]), {"system"})
+        self.assertIn("system/diagrams/system-context.png", saved["written"])
+        self.assertIn("system/evidence/source-references.json", saved["written"])
+        self.assertIn("](../diagrams/data-flow.png)",
+                      (self.output / "system/reports/data-flow.md").read_text(encoding="utf-8"))
+        self.assertIn("](system/diagrams/data-flow.png)", (self.output / "README.md").read_text(encoding="utf-8"))
+        self.assertFalse(list(self.output.rglob("*.mmd")))
+
+    def test_backend_only_and_integrated_application_do_not_use_system(self):
+        with self.subTest("backend"):
+            self.component("services/intake", "backend")
+            plan, _ = self.generated("--tools")
+            self.assertEqual(plan["classification"], "backend-only")
+            self.assertTrue((self.output / "intake/reports/technology-stack.md").exists())
+        with self.subTest("integrated web"):
+            self.components.clear()
+            self.component(".", "full-stack", name="console")
+            plan, _ = self.generated("--architecture --text --output=combined-role")
+            self.assertEqual(plan["classification"], "full-stack")
+            self.assertTrue((self.root / "combined-role/console/reports/architecture.md").exists())
+            self.assertFalse((self.root / "combined-role/system").exists())
+
+    def test_full_stack_scoped_refresh_and_component_evidence(self):
+        self.component("apps/mobile", "frontend")
+        self.component("services/api", "backend")
+        self.component("services/notifications", "backend")
+        self.generated("--architecture --data --tools")
+        before = {path: path.read_bytes() for path in (self.output / "api").rglob("*") if path.is_file()}
+        first = self.generated("--data --keep-source --scope=apps/mobile")[0]
+        self.assertEqual(first["classification"], "full-stack")
+        self.assertEqual(set(first["component_plans"]), {"mobile"})
+        self.assertTrue((self.output / "mobile/diagrams/data-flow.mmd").exists())
+        self.generated("--data --scope=apps/mobile")
+        self.assertFalse((self.output / "mobile/diagrams/data-flow.mmd").exists())
+        self.assertTrue(list((self.output / "history").glob("*/mobile/diagrams/data-flow.mmd")))
+        self.assertFalse((self.output / "system").exists())
+        self.assertTrue((self.output / "notifications/reports/architecture.md").exists())
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        manifest = json.loads((self.output / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["diagram_rendering"]["mobile/diagrams/data-flow.png"]["status"], "rendered")
+        self.assertTrue(all(item["generation_timestamp"] for item in manifest["components"]))
+        evidence = json.loads((self.output / "mobile/evidence/source-references.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(item["path"] == "services/api/entry.py" for item in evidence["entries"]))
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_independent_repos_and_duplicate_names_use_active_workspace(self):
+        front = self.component("apps/portal", "frontend")
+        a = self.component("services/core/api", "backend")
+        b = self.component("services/edge/api", "backend")
+        for directory in (front, a, b):
+            subprocess.run(["git", "init", "-q", str(directory)], check=True, capture_output=True)
+        context = {"cwd": str(a), "active_workspace": str(self.root)}
+        plan, _ = self.generated("--data --output=docs/analysis --format=drawio", **context)
+        output = self.root / "docs/analysis"
+        duplicate_ids = [item["id"] for item in plan["components"] if item["name"] == "api"]
+        self.assertEqual(len(set(duplicate_ids)), 2)
+        self.assertTrue(all((output / name / "diagrams/data-flow.drawio").exists() for name in duplicate_ids))
+        self.assertEqual(sum(item["git_root"] is not None for item in plan["components"]), 3)
+        self.assertFalse((a / "docs").exists())
+        self.assertFalse((b / "project-insight").exists())
+        self.assertFalse((output / "system").exists())
+        initial = dispatch({"action": "resolve", "command": "$project-insight --changes",
+                            "cwd": str(a), "active_workspace": str(self.root)})
+        self.assertEqual(Path(initial["workspace"]), self.root)
+        self.assertFalse(initial["plan"])
+        git_plan = self.call("resolve", "--changes", **context)
+        self.assertEqual(set(git_plan["component_plans"]), {"portal", *duplicate_ids})
+
+    def test_explicit_formats_and_keep_source_conflicts(self):
+        self.component("apps/portal", "frontend")
+        for fmt, suffix in (("mermaid", "mmd"), ("svg", "svg"), ("drawio", "drawio")):
+            _, saved = self.generated(f"--data --diagram --format={fmt} --output=out-{fmt}")
+            self.assertIn(f"system/diagrams/data-flow.{suffix}", saved["written"])
+        for args in ("--keep-source --text", "--keep-source --format=mermaid",
+                     "--layout=combined", "--dry-run"):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.call("resolve", args)
+        with self.assertRaisesRegex(ValueError, "Invalid or empty rendered PNG"):
+            content = base64.b64decode(png_fixture()["base64"])[:-4] + b"bad!"
+            from artifacts import artifact_blob
+            artifact_blob("diagram.png", {"base64": base64.b64encode(content).decode()}, "diagram")
 
 
 if __name__ == "__main__":

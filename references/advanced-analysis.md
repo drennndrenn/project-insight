@@ -6,11 +6,11 @@ Start with focused terms, routes, domain vocabulary, entry points, tests or docs
 
 ## Changes
 
-Use read-only Git status and staged/unstaged diffs with `--no-ext-diff --no-textconv`, and inspect relevant untracked source selectively. Honor scope and exclusions for file content, especially untracked data and diffs that might expose secrets. Attribute staged, unstaged and untracked parts. Explain components, behavior, architecture and data changes only where traceable. Never commit, revert or stash.
+Use read-only Git status and staged/unstaged diffs with `--no-ext-diff --no-textconv`, and inspect relevant untracked source selectively. In a multi-repository workspace use each component's Git context and keep paths relative to the workspace in reports and evidence. Honor scope and exclusions for file content, especially untracked data and diffs that might expose secrets. Attribute staged, unstaged and untracked parts. Explain components, behavior, architecture and data changes only where traceable. Never commit, revert or stash.
 
 ## Compare
 
-Resolve both local commit IDs before analysis. Use a two-endpoint comparison (`git diff A B`, not a merge-base diff), object-backed path listings and targeted blob inspection with pinned SHA IDs. Disable external diff and text conversion. Identify architecture, tools, features, APIs, schema, dependencies and data flow changes with relevant evidence from each revision. Record the pinned revision in historical evidence entries. Never fetch, check out or reset. Treat links and submodule pointers as boundaries.
+Resolve both local commit IDs in the relevant component repository before analysis. Use a two-endpoint comparison (`git diff A B`, not a merge-base diff), object-backed path listings and targeted blob inspection with pinned SHA IDs. Disable external diff and text conversion. Identify architecture, tools, features, APIs, schema, dependencies and data flow changes with relevant evidence from each revision. Record the pinned revision in historical evidence entries. Never fetch, check out or reset. Treat links and submodule pointers as boundaries.
 
 ## Verify
 

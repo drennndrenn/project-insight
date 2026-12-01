@@ -91,26 +91,33 @@ def safe_join(root, relative, *, dot=False):
     return target
 
 
-def workspace(cwd, explicit):
+def workspace(cwd, explicit, active=None, *, git_fallback=False):
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
         raise ValueError("Provide the absolute working directory.")
     cwd = Path(cwd).resolve(strict=True)
     if not cwd.is_dir():
         raise ValueError("The working directory must be a directory.")
-    git_root = git_text(cwd, "rev-parse", "--show-toplevel")
-    repo = Path(git_root).resolve() if git_root else None
-    if explicit is not None:
-        if not isinstance(explicit, str) or not Path(explicit).is_absolute():
-            raise ValueError("Provide the absolute active workspace root.")
-        root = Path(explicit).resolve(strict=True)
-        if not root.is_dir() or not within(root, cwd):
-            raise ValueError("The active workspace must contain the working directory.")
-        if repo and within(root, repo) and root != repo:
-            raise ValueError("The working directory belongs to a nested repository. Select its actual workspace.")
+    forbidden = {Path.home().resolve(), *((Path.home() / name).resolve()
+                                         for name in ("Desktop", "Documents", "Downloads"))}
+    candidate = explicit if explicit is not None else active
+    if candidate is not None:
+        if not isinstance(candidate, str):
+            raise ValueError("Provide the active workspace root as a path.")
+        if Path(candidate).is_absolute():
+            root = Path(candidate).resolve(strict=True)
+        elif explicit is not None:
+            root = safe_join(cwd, candidate, dot=True).resolve(strict=True)
+        else:
+            raise ValueError("Provide the absolute active Codex workspace root.")
+        if not root.is_dir() or (explicit is None and not within(root, cwd)):
+            raise ValueError("The active Codex workspace must contain the working directory.")
     else:
-        root = repo or cwd
-        if root in {Path.home().resolve(), Path(root.anchor)}:
-            raise ValueError("Select the active project directory before running a project analysis.")
+        git_root = git_text(cwd, "rev-parse", "--show-toplevel") if git_fallback else None
+        root = Path(git_root).resolve() if git_root else cwd
+    if root in forbidden or root == Path(root.anchor):
+        raise ValueError("The workspace boundary is ambiguous. Select the intended project directory.")
+    git_root = git_text(root, "rev-parse", "--show-toplevel")
+    repo = root if git_root and Path(git_root).resolve() == root else None
     return root, repo
 
 
@@ -154,9 +161,10 @@ def inventory(output):
         raise ValueError("An existing manifest is not recognized as Project Insight metadata. Choose another --output.")
     files = data["files"]
     for rel, metadata in files.items():
-        if (not re.fullmatch(r"(?:reports/[^/]+\.md|diagrams/[^/]+\.(?:mmd|drawio|svg|png)|"
-                             r"traces/[^/]+/(?:report\.md|flow\.(?:mmd|drawio|svg|png))|"
-                             r"README\.md|evidence/source-references\.json)", rel)
+        if (not re.fullmatch(r"(?:(?:[a-zA-Z0-9_-]{1,80}/)?(?:reports/[^/]+\.md|"
+                             r"diagrams/[^/]+\.(?:mmd|drawio|svg|png)|"
+                             r"traces/[^/]+/(?:report\.md|flow(?:-\d+)?\.(?:mmd|drawio|svg|png))|"
+                             r"evidence/source-references\.json)|README\.md)", rel)
                 or not isinstance(metadata, dict) or not isinstance(metadata.get("section"), str)
                 or not HASH.fullmatch(str(metadata.get("digest")))):
             raise ValueError("The existing Project Insight manifest has invalid file ownership records.")
@@ -202,8 +210,8 @@ def source_path(root, output, relative, excludes):
     for parent in path.parents:
         if parent == root:
             break
-        if managed_root(parent) or (parent / ".git").exists():
-            raise ValueError(f"Evidence crosses an excluded documentation or repository boundary: {relative!r}.")
+        if managed_root(parent):
+            raise ValueError(f"Evidence crosses an excluded documentation boundary: {relative!r}.")
     name = path.name.lower()
     if (name.startswith(".env") and not name.endswith((".example", ".sample", ".template"))
             or name in {".netrc", ".npmrc", "credentials", "id_rsa", "id_ed25519"}
@@ -257,7 +265,7 @@ def git_state(repo, root, output=None):
     return {"revision": revision, "dirty": bool(status), "status_fingerprint": digest(status)}
 
 
-def freshness(root, output, files, state, excludes=()):
+def freshness(root, output, files, state, excludes=(), *, component_git=None, legacy_system=False):
     result = {}
     fingerprints = {}
     for rel, meta in files.items():
@@ -270,10 +278,13 @@ def freshness(root, output, files, state, excludes=()):
         if file_digest(path) != meta["digest"]:
             result[rel] = "manually changed"
             continue
+        if legacy_system and rel.startswith("system/"):
+            result[rel] = "legacy layout"
+            continue
         if meta.get("verification") == "stale":
             result[rel] = "stale"
             continue
-        if meta.get("git") != state:
+        if meta.get("git") != (component_git or {}).get(meta.get("component"), state):
             result[rel] = "potentially outdated"
             continue
         sources = meta.get("sources", {})

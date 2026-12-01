@@ -22,8 +22,10 @@ Open the project you want to document and enter one of these prompts in Codex. O
 | `$project-insight --list`, `--verify`, or `--refresh` | List saved documentation, check it against current source, or regenerate selected sections |
 | `$project-insight --tools --no-save` | Return a technology inventory in Codex without writing files |
 
-Choose an audience, depth, language, scope, or focus. Output can be Markdown, tables, diagrams, or both. Diagrams support Mermaid and editable Draw.io, plus SVG and PNG when a compatible local renderer is available. [Full command reference](references/command-reference.md)
+Choose an audience, depth, language, scope, or focus. Output can be Markdown, tables, diagrams, or both. PNG is the default diagram format. Use `--keep-source` to retain Mermaid alongside a successful render. If rendering fails, the skill saves Mermaid and reports the failure. Mermaid, editable Draw.io, and SVG are also available. [Full command reference](references/command-reference.md)
 
 ## Evidence and file handling
 
-By default, reports, diagrams, an index, a manifest, and source references are saved under `project-insight/` in the active workspace. Findings cite source and distinguish verified facts, inferences, and unknowns. Refreshes archive replaced managed files and protect manual edits. Inspection is static and leaves application files and Git state untouched. The skill excludes secrets and generated documentation from ordinary analysis.
+By default, reports, diagrams, an index, a manifest, and source references are saved under `project-insight/` in the active workspace. Frontend-only workspaces use `system/`. Full-stack and backend workspaces use component folders under one index and manifest, including when components have independent Git repositories. Findings cite source and distinguish verified facts, inferences, and unknowns. Refreshes archive replaced managed files and protect manual edits. Inspection is static and leaves application files and Git state untouched. The skill excludes secrets and generated documentation from ordinary analysis.
+
+Use `$project-insight --migrate --dry-run` to preview copies of older component-level documentation, then `$project-insight --migrate` to copy it while preserving the originals.
