@@ -12,12 +12,12 @@ from artifacts import apply_output, index_bytes, managed_prior
 from command import VERSION, path_parts
 from workspace import (
     EVIDENCE, INDEX, MANIFEST, OWNER, digest, freshness, inventory, json_bytes,
-    linked, safe_join, secret_guard, within,
+    linked, registry_metadata, safe_join, secret_guard, within,
 )
 
 
 ARTIFACT = re.compile(
-    r"(?:reports/[^/]+\.md|diagrams/[^/]+\.(?:mmd|drawio|svg|png)|"
+    r"(?:reports/[^/]+\.md|diagrams/(?:traces/[^/]+/)?[^/]+\.(?:mmd|drawio|svg|png)|"
     r"traces/[^/]+/(?:report\.md|flow(?:-\d+)?\.(?:mmd|drawio|svg|png)))\Z"
 )
 LOCAL_LINK = re.compile(r"(\]\(\s*)(<[^>\r\n]+>|[^\s)]+)|(^[ \t]*\[[^\]\r\n]+\]:[ \t]*)(<[^>\r\n]+>|[^\s]+)", re.M)
@@ -54,7 +54,7 @@ def selector_base(components, source):
     owners = [
         (len(path_parts(entry["path"], dot=True)), entry)
         for entry in components
-        if within(PurePosixPath(entry["path"]), PurePosixPath(source))
+        if entry.get("available", True) and within(PurePosixPath(entry["path"]), PurePosixPath(source))
     ]
     return max(owners, key=lambda entry: entry[0])[1] if owners else None
 
@@ -65,6 +65,32 @@ def add_prefix(base, relative):
     parent = PurePosixPath(base)
     path = PurePosixPath(*path_parts(relative, dot=True))
     return (path if within(parent, path) else parent / path).as_posix()
+
+
+def legacy_workspace(root, source, manifest):
+    configured = manifest.get("workspace", {}).get("output")
+    if manifest.get("registry_schema"):
+        parts = path_parts(configured)
+        relative = source.relative_to(root).parts
+        if len(relative) <= len(parts) or relative[-len(parts):] != tuple(parts):
+            raise ValueError("The legacy destination does not match its recorded output path.")
+        return PurePosixPath(*relative[:-len(parts)])
+    return PurePosixPath(source.parent.relative_to(root).as_posix())
+
+
+def legacy_ids(root, sources):
+    identities = {}
+    for relative in sources:
+        try:
+            source = safe_join(root, relative)
+            manifest, _ = inventory(source)
+            base = legacy_workspace(root, source, manifest)
+        except (ValueError, OSError):
+            continue
+        for entry in manifest.get("components", []):
+            path = (base / entry["path"]).as_posix()
+            identities.setdefault(os.path.normcase(path), set()).add(entry["id"])
+    return {path: next(iter(ids)) for path, ids in identities.items() if len(ids) == 1}
 
 
 def rewrite_markdown(blob, root, source, target, mapping):
@@ -105,9 +131,10 @@ def queue_file(output, changes, relative, blob):
     return "copy"
 
 
-def source_metadata(metadata, component, origin, raw_digest, blob):
+def source_metadata(metadata, component, base, origin, raw_digest, blob):
     entry = dict(metadata)
-    base = component["path"]
+    if metadata.get("component"):
+        entry["migration_component"] = metadata["component"]
     entry["component"] = component["id"]
     entry["digest"] = digest(blob)
     entry["migration_origin"] = origin
@@ -125,8 +152,7 @@ def source_metadata(metadata, component, origin, raw_digest, blob):
     return entry
 
 
-def migrated_registry(source_manifest, source_files, blobs, mapped, component, key):
-    records = []
+def migrated_registry(source_manifest, source_files, blobs, mapped, base, key, additions):
     for relative, value in blobs.items():
         if not (relative == EVIDENCE or relative.endswith("/" + EVIDENCE)) or relative.startswith("history/"):
             continue
@@ -134,18 +160,30 @@ def migrated_registry(source_manifest, source_files, blobs, mapped, component, k
         if digest(value) != metadata.get("digest"):
             # A hand-edited registry is preserved in the history snapshot.
             continue
-        registry = json.loads(value)
+        try:
+            registry = json.loads(value)
+        except ValueError:
+            continue  # The original registry is still in the copied snapshot.
+        if not isinstance(registry, dict) or not isinstance(registry.get("entries"), list):
+            continue
         for position, old in enumerate(registry["entries"]):
-            targets = [mapped[path] for path in old.get("artifacts", []) if path in mapped]
-            if not targets:
+            if not isinstance(old, dict) or not isinstance(old.get("artifacts"), list):
                 continue
-            record = {**old, "artifacts": targets,
-                      "id": f"legacy:{key}:{relative}:{old.get('id', position)}",
-                      "run": f"legacy:{key}:{old.get('run', source_manifest.get('run', 'unknown'))}"}
-            if old.get("path"):
-                record["path"] = add_prefix(component["path"], old["path"])
-            records.append(record)
-    return records
+            targets = {}
+            for path in old.get("artifacts", []):
+                if isinstance(path, str) and path in mapped:
+                    artifact, evidence = mapped[path]
+                    targets.setdefault(evidence, []).append(artifact)
+            for evidence, artifacts in targets.items():
+                record = {**old, "artifacts": artifacts,
+                          "id": f"legacy:{key}:{relative}:{old.get('id', position)}",
+                          "run": f"legacy:{key}:{old.get('run', source_manifest.get('run', 'unknown'))}"}
+                if old.get("path"):
+                    try:
+                        record["path"] = add_prefix(base, old["path"])
+                    except ValueError:
+                        continue
+                additions.setdefault(evidence, []).append(record)
 
 
 def collect_source(context, relative_source, changes, ownership, manuals, additions, notices):
@@ -153,12 +191,14 @@ def collect_source(context, relative_source, changes, ownership, manuals, additi
     source = safe_join(root, relative_source)
     if source == output or within(output, source) or within(source, output):
         raise ValueError("Migration source and destination must be separate documentation directories.")
-    source_manifest, source_files = inventory(source)
-    if not source_manifest:
+    try:
+        source_manifest, source_files = inventory(source)
+        base = legacy_workspace(root, source, source_manifest)
+    except (ValueError, OSError) as error:
+        notices.append(f"{relative_source}: unreadable registry, source preserved. {error}")
         return
-    component = selector_base(context["components"], relative_source)
-    if component is None:
-        notices.append(f"{relative_source}: no component owner was established; source preserved.")
+    if not source_manifest:
+        notices.append(f"{relative_source}: no recognized manifest, source preserved for manual review.")
         return
     blobs = {}
     for relative, path in legacy_files(source):
@@ -173,7 +213,8 @@ def collect_source(context, relative_source, changes, ownership, manuals, additi
     source_key = digest(relative_source.encode())[:12]
     snapshot = digest(json_bytes([[path, digest(value)] for path, value in blobs.items()]))[:12]
     archive = f"history/legacy-{source_key}-{snapshot}"
-    folder = component["evidence_path"].split("/evidence/", 1)[0] if "/evidence/" in component["evidence_path"] else ""
+    old_components = source_manifest.get("components", [])
+    owners = {}
     destinations = {}
     pending = {}
     occupied_names = {name.casefold() for name in changes}
@@ -183,6 +224,20 @@ def collect_source(context, relative_source, changes, ownership, manuals, additi
         if canonical is None:
             destinations[relative] = f"{archive}/{relative}"
             continue
+        old_id = source_files.get(relative, {}).get("component")
+        folder = relative.partition("/")[0] if canonical != relative else ""
+        candidates = [item for item in old_components if item["id"] == old_id or item["prefix"] == folder]
+        component = selector_base(context["components"], (base / candidates[0]["path"]).as_posix()) if len(candidates) == 1 else None
+        if not candidates:
+            component = selector_base(context["components"], base.as_posix())
+        if len(candidates) > 1 and context["classification"] == "frontend-only":
+            component = selector_base(context["components"], (base / candidates[0]["path"]).as_posix())
+        if component is None:
+            destinations[relative] = f"{archive}/{relative}"
+            notices.append(f"{relative_source}/{relative}: no unique component owner; copied to history.")
+            continue
+        owners[relative] = component
+        folder = component["prefix"]
         destination = f"{folder}/{canonical}" if folder else canonical
         target = safe_join(output, destination)
         origin = f"{relative_source}/{relative}"
@@ -201,7 +256,7 @@ def collect_source(context, relative_source, changes, ownership, manuals, additi
     mapped = {}
     for relative, destination in destinations.items():
         if relative in already_present:
-            mapped[relative] = destination
+            mapped[relative] = (destination, owners[relative]["evidence_path"])
             continue
         original = blobs[relative]
         blob = original
@@ -213,22 +268,21 @@ def collect_source(context, relative_source, changes, ownership, manuals, additi
             continue
         if relative not in pending:
             continue
-        mapped[relative] = destination
+        component = owners[relative]
+        mapped[relative] = (destination, component["evidence_path"])
         prior = source_files.get(relative, {})
         if prior.get("digest") == digest(original) and prior.get("section") != "metadata":
-            ownership[destination] = source_metadata(prior, component, f"{relative_source}/{relative}", digest(original), blob)
+            ownership[destination] = source_metadata(prior, component, base, f"{relative_source}/{relative}", digest(original), blob)
             ownership[destination]["evidence"] = component["evidence_path"]
         else:
             manuals[destination] = source_metadata(
-                {"section": "manual"}, component, f"{relative_source}/{relative}", digest(original), blob,
+                {"section": "manual"}, component, base, f"{relative_source}/{relative}", digest(original), blob,
             )
             if blob != original:
                 exact = f"{archive}/{relative}"
                 if queue_file(output, changes, exact, original) == "conflict":
                     notices.append(f"Protected archive collision at {exact}; original preserved.")
-    records = migrated_registry(source_manifest, source_files, blobs, mapped, component, source_key)
-    if records:
-        additions.setdefault(component["evidence_path"], []).extend(records)
+    migrated_registry(source_manifest, source_files, blobs, mapped, base, source_key, additions)
 
 
 def migrate(context, data, files, dry_run):
@@ -265,8 +319,12 @@ def migrate(context, data, files, dry_run):
         for relative in changes.keys() & ownership.keys():
             if ownership[relative]["section"] != "metadata":
                 statuses[relative] = "migrated; verification pending"
-        for relative in manuals:
-            statuses[relative] = "migrated manual (protected)"
+        for relative, metadata in manuals.items():
+            path = safe_join(output, relative)
+            statuses[relative] = ("migrated manual (protected)" if relative in changes else
+                                  "missing" if not path.is_file() else
+                                  "migrated manual (protected)" if digest(path.read_bytes()) == metadata["digest"] else
+                                  "manually changed")
         index_metadata = {**ownership, **manuals}
         project = data.get("project_name", root.name)
         previous_components = {item["id"]: item for item in data.get("components", [])}
@@ -286,7 +344,8 @@ def migrate(context, data, files, dry_run):
                             "digest": digest(changes[INDEX])}
         manifest = {
             **data, "owner": OWNER, "skill_version": VERSION, "project_name": project,
-            "workspace": {"name": project, "root": "."}, "classification": classification,
+            **registry_metadata(root, output, data, project, run, stamp, ["migrate"], "."),
+            "classification": classification,
             "components": components, "generation_timestamp": stamp, "legacy_system": legacy_system,
             "run": run, "files": ownership, "manual_artifacts": manuals,
             "generated_paths": sorted({*ownership, *manuals, MANIFEST}),
@@ -303,7 +362,7 @@ def migrate(context, data, files, dry_run):
         prior = safe_join(output, MANIFEST).read_bytes() if data else None
         archived = apply_output(output, changes, originals, prior, run)
     return {
-        "workspace": str(root), "output_path": str(output), "dry_run": dry_run,
+        "workspace": str(root), "output_path": str(output), "dry_run": dry_run, "routing": context["routing"],
         "legacy_outputs": context["legacy_outputs"],
         "planned": sorted(changes), "written": [] if dry_run else sorted(changes),
         "archived": archived, "limitations": notices,

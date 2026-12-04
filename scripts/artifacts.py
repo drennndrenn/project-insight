@@ -16,7 +16,7 @@ from urllib.parse import quote
 from command import VERSION, path_parts
 from workspace import (
     INDEX, MANIFEST, OWNER, digest, file_digest, freshness, json_bytes,
-    read_json, safe_join, secret_guard, source_path,
+    read_json, registry_metadata, safe_join, secret_guard, source_path,
 )
 
 STATUS = {"VERIFIED", "INFERRED", "UNKNOWN", "NOT APPLICABLE"}
@@ -267,6 +267,20 @@ def managed_prior(output, files, relative):
     return blob
 
 
+def linked_by_prior_report(output, retired, changes, files):
+    for relative in files:
+        if relative in changes or relative == INDEX or not relative.endswith(".md"):
+            continue
+        path = safe_join(output, relative)
+        if not path.is_file():
+            continue
+        link = posixpath.relpath(retired, str(PurePosixPath(relative).parent))
+        content = path.read_text(encoding="utf-8", errors="replace")
+        if link in content or quote(link, safe="/") in content:
+            return True
+    return False
+
+
 def replace_atomic(target, blob):
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".insight-", dir=target.parent)
@@ -346,8 +360,7 @@ def publish(payload, context):
     for relative, verdict in verdicts.items():
         if relative not in files or files[relative]["section"] == "metadata":
             raise ValueError("Verification may reference only previously managed reports or diagrams.")
-        if (options["scope"] != "." and files[relative].get("component") is not None
-                and files[relative]["component"] not in verify_components):
+        if options["scope"] != "." and files[relative].get("component") not in verify_components:
             raise ValueError("Verification is limited to the selected components.")
         target = safe_join(output, relative)
         if verdict == "verified" and (
@@ -409,12 +422,18 @@ def publish(payload, context):
     for relative, blob in changes.items():
         route = ownership[relative]
         component = route["component"]
+        members = context["component_plans"][component].get("members", [component])
+        generation_revisions = {member: context["component_git"].get(member, state)["revision"] for member in members}
         files[relative] = {
             "section": route["section"], "component": component, "timestamp": stamp, "run": run,
             "digest": digest(blob), "profile": profile, "git": context["component_git"].get(component, state),
             "sources": hashes[relative], "evidence": route["evidence_path"],
+            "source_revisions": generation_revisions,
             "verification": "generated; verification pending",
         }
+        if route["section"] == "compare":
+            files[relative]["comparison_commits"] = {member: context["comparison_commits_by_component"][member]
+                                                       for member in members if member in context["comparison_commits_by_component"]}
         if not relative.endswith(".md"):
             suffix = Path(relative).suffix[1:]
             files[relative]["artifact_format"] = "mermaid" if suffix == "mmd" else suffix
@@ -432,6 +451,8 @@ def publish(payload, context):
         prior_source = old_rendering.get(requested, {}).get("source")
         retired = prior_source if status == "rendered" and not source else requested if status == "fallback" else None
         if not retired or retired in changes or retired not in files:
+            continue
+        if linked_by_prior_report(output, retired, changes, {**files, **manifest.get("manual_artifacts", {})}):
             continue
         previous = files[retired]
         expected = {"fallback", "source retained"} if retired == prior_source else {"rendered"}
@@ -481,16 +502,18 @@ def publish(payload, context):
     changes.update(evidence_by_file)
     for key in (INDEX, *evidence_by_file):
         files[key] = {"section": "metadata", "timestamp": stamp, "run": run, "digest": digest(changes[key])}
+    sections = list(dict.fromkeys(route["section"] for route in plan.values()))
     manifest_next = {
         **manifest, "owner": OWNER, "skill_version": VERSION, "project_name": project,
-        "workspace": {"name": project, "root": "."}, "classification": context["classification"],
+        **registry_metadata(root, output, manifest, project, run, stamp, sections, options["scope"]),
+        "classification": context["classification"],
         "components": components, "legacy_outputs": context["legacy_outputs"],
         "legacy_system": context["legacy_system"],
         "generation_timestamp": stamp, "invoked_command": (
             payload["command"].replace(options["workspace"], "<workspace>")
             if options.get("workspace") else payload["command"]
         ),
-        "selected_analysis_options": list(dict.fromkeys(route["section"] for route in plan.values())),
+        "selected_analysis_options": sections,
         "audience": options["audience"],
         "depth": options["depth"], "language": options["language"], "output_mode": mode,
         "diagram_format": options["format"], "diagram_rendering": {**old_rendering, **rendering},

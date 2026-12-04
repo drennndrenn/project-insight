@@ -6,7 +6,9 @@ Defaults are overview, architecture, tools, data, features and structure. Audien
 
 ## Output locations
 
-The skill classifies the workspace before applying scope. Frontend-only workspaces use `project-insight/system/`. Workspaces with backend services use named component folders, such as `project-insight/web/` and `project-insight/api/`. A single backend uses its own component folder. Unknown workspaces use discovered component identities or flat single-project routes when no reliable grouping exists. Scope limits which components are documented. Layout is automatic, and `--layout` is unsupported.
+Every saving command adds to the workspace-level registry and index. Run `--tools`, `--improve`, `--limitations`, and `--users` in separate conversations and the reports accumulate under each applicable component. Regenerating a report archives its previous managed version. Registered components keep their IDs when a later session starts inside their source directory or Git repository.
+
+The skill classifies the workspace before applying scope. Frontend-only workspaces use `project-insight/system/`. Workspaces with backend services use registered component folders, such as `project-insight/web/` and `project-insight/api/`. A single backend uses its own component folder. Unknown workspaces use discovered component identities or flat single-project routes when no reliable grouping exists. Layout is automatic, and `--layout` is unsupported.
 
 ## Analysis selectors
 
@@ -45,7 +47,7 @@ Paths below are relative to the selected component folder or single-project outp
 
 | Targeted selector | Meaning and destination |
 | --- | --- |
-| --trace="Feature or process" | Follow the named implementation. traces/<slug>/report.md and applicable flow.png. |
+| --trace="Feature or process" | Follow the named implementation. `traces/<slug>/report.md` and applicable `diagrams/traces/<slug>/flow.png`. |
 | --changes | Staged, unstaged and relevant untracked changes. reports/changes.md. Requires Git. |
 | --compare="revisionA..revisionB" | Compare two local Git commits within a repository. Scope to a component when needed to disambiguate revisions. reports/comparison.md. |
 | --verify | Compare prior documentation and diagrams against current source without rewriting them. reports/verification.md. |
@@ -94,11 +96,11 @@ Select at most one output mode. Text and table reject diagram modifiers. An expl
 | --audience=VALUE | developer, client, academic, management, handover |
 | --depth=VALUE | basic, standard, deep |
 | --workspace="path" | Explicit workspace root. Accepts an absolute path or a path relative to the working directory. |
-| --scope="relative/path" | Directory, module, application or file within the workspace. Dependencies outside scope may be identified when needed. |
+| --scope="relative/path" | Workspace-relative source path or registered component ID. Dependencies outside scope may be identified when needed. |
 | --focus="subject" | Prioritize the named component, entity or process |
 | --exclude="path-or-pattern" | Relative path or glob. Repeat as needed. Bare patterns match a path component. Double star spans directories. |
 | --language="language" | Documentation language. Preserve source identifiers and technology names. |
-| --output="relative/path" | Override the workspace-relative save directory. With --list or --verify, select the inventory destination. |
+| --output="relative/path" | Select a custom workspace-relative destination for this invocation. Request it again to reuse its registry. Ordinary commands continue to use the default. |
 | --no-save | Return results in Codex without creating documentation. With --output, only --verify and --refresh may read prior documentation from that destination. |
 | --refresh | Reinspect the selected analysis and archive replaced records when saving. Without selectors, regenerate previously known standard sections or use the defaults. |
 | --evidence | Expand source locators and evidence tables. Evidence is collected in every analysis. |
@@ -116,6 +118,7 @@ The root has one `README.md` and one `manifest.json`. Components keep their own 
 $project-insight
 $project-insight --all
 $project-insight --tools
+$project-insight --improve --scope="admin_dashboard"
 $project-insight --data
 $project-insight --architecture --data --tools
 $project-insight --architecture --diagram --audience=client

@@ -1,5 +1,7 @@
 # Targeted and history-dependent analysis
 
+Resolve these selectors through the same workspace registry and save plan as standard reports. Scope by workspace-relative source path or registered component ID. Use the selected component's Git context for source evidence and the centralized output for artifacts.
+
 ## Trace
 
 Start with focused terms, routes, domain vocabulary, entry points, tests or docs. Follow actual functions, classes, calls, conditions, validation, storage, external messages, error paths and final output. Use a representative sequence or flow diagram. If the feature is not identifiable, report the searched areas and uncertainty and omit speculative diagrams. Use the slugged path from the helper to preserve prior traces.

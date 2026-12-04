@@ -8,13 +8,19 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import uuid
 
-from command import path_parts
+from command import RESERVED, path_parts
 
 OWNER = "project-insight:managed:v1"
 MANIFEST = "manifest.json"
 INDEX = "README.md"
 EVIDENCE = "evidence/source-references.json"
+DEFAULT_OUTPUT = "project-insight"
+REGISTRY_SCHEMA = 1
+COMPONENT_ID = re.compile(r"[a-zA-Z0-9_-]{1,80}\Z")
+RESERVED_IDS = {"system", "reports", "diagrams", "evidence", "traces", "history", DEFAULT_OUTPUT}
+KINDS = {"frontend", "backend", "full-stack", "shared", "infrastructure", "unknown"}
 EXCLUDED = {
     ".git", ".venv", "venv", "node_modules", "dist", "build", "target", "vendor",
     "__pycache__", "project-insight", ".cache", ".idea", ".tox", ".pytest_cache",
@@ -91,7 +97,43 @@ def safe_join(root, relative, *, dot=False):
     return target
 
 
-def workspace(cwd, explicit, active=None, *, git_fallback=False):
+def repo_root(directory):
+    repo = git_text(directory, "rev-parse", "--show-toplevel")
+    return Path(repo).resolve() if repo else None
+
+
+def registry_parents(cwd, forbidden, selected_output):
+    """Find ancestors with a registry that actually owns the invocation path."""
+    matches, unreadable = [], []
+    for parent in cwd.parents:
+        if parent in forbidden or parent == Path(parent.anchor):
+            break
+        if any(part.lower() in EXCLUDED for part in cwd.relative_to(parent).parts):
+            continue
+        for relative in dict.fromkeys((DEFAULT_OUTPUT, selected_output)):
+            output = parent / relative
+            if not output.exists() and not linked(output):
+                continue
+            try:
+                output = output_path(parent, {"output": relative})
+                if relative == DEFAULT_OUTPUT and not (output / MANIFEST).exists() and any(output.iterdir()):
+                    unreadable.append(parent)
+                    continue
+                data, _ = inventory(output, root=parent)
+            except (ValueError, OSError):
+                if relative == DEFAULT_OUTPUT:
+                    unreadable.append(parent)
+                continue
+            for item in data.get("components", []):
+                component = safe_join(parent, item["path"], dot=True)
+                if within(component, cwd) and (component != parent or (
+                    item.get("available", True) and repo_root(cwd) == repo_root(parent)
+                )):
+                    matches.append((parent, component))
+    return matches, unreadable
+
+
+def workspace(cwd, explicit, active=None, *, git_fallback=True, selected_output=DEFAULT_OUTPUT):
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
         raise ValueError("Provide the absolute working directory.")
     cwd = Path(cwd).resolve(strict=True)
@@ -100,6 +142,7 @@ def workspace(cwd, explicit, active=None, *, git_fallback=False):
     forbidden = {Path.home().resolve(), *((Path.home() / name).resolve()
                                          for name in ("Desktop", "Documents", "Downloads"))}
     candidate = explicit if explicit is not None else active
+    root = None
     if candidate is not None:
         if not isinstance(candidate, str):
             raise ValueError("Provide the active workspace root as a path.")
@@ -111,13 +154,28 @@ def workspace(cwd, explicit, active=None, *, git_fallback=False):
             raise ValueError("Provide the absolute active Codex workspace root.")
         if not root.is_dir() or (explicit is None and not within(root, cwd)):
             raise ValueError("The active Codex workspace must contain the working directory.")
-    else:
-        git_root = git_text(cwd, "rev-parse", "--show-toplevel") if git_fallback else None
-        root = Path(git_root).resolve() if git_root else cwd
+    if explicit is None:
+        matches, unreadable = registry_parents(cwd, forbidden, selected_output)
+        current_registry = any((cwd / relative / MANIFEST).exists() or linked(cwd / relative / MANIFEST)
+                               for relative in {DEFAULT_OUTPUT, selected_output})
+        # Some hosts launch a new session with the component itself as its active root.
+        # A parent registry that owns that active root establishes the broader workspace.
+        established = {parent for parent, component in matches
+                       if (root is None or within(component, root)) and (not current_registry or component != parent)}
+        if len(established) > 1:
+            candidates = ", ".join(str(path) for path in sorted(established))
+            raise ValueError(f"Several Project Insight workspaces contain this component: {candidates}. Specify --workspace.")
+        if established:
+            root = established.pop()
+        elif not current_registry and any(root is None or within(parent, root) and parent != root for parent in unreadable):
+            raise ValueError("An ancestor has an unreadable Project Insight registry. Specify --workspace before proceeding.")
+        elif root is None and current_registry:
+            root = cwd
+    if root is None:
+        root = (repo_root(cwd) if git_fallback else None) or cwd
     if root in forbidden or root == Path(root.anchor):
         raise ValueError("The workspace boundary is ambiguous. Select the intended project directory.")
-    git_root = git_text(root, "rev-parse", "--show-toplevel")
-    repo = root if git_root and Path(git_root).resolve() == root else None
+    repo = root if repo_root(root) == root else None
     return root, repo
 
 
@@ -152,27 +210,116 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def inventory(output):
+def inventory(output, *, root=None):
     path = safe_join(output, MANIFEST)
     if not path.exists():
         return {}, {}
     data = read_json(path)
     if not isinstance(data, dict) or data.get("owner") != OWNER or not isinstance(data.get("files"), dict):
-        raise ValueError("An existing manifest is not recognized as Project Insight metadata. Choose another --output.")
+        raise ValueError("An existing manifest is not recognized as Project Insight metadata.")
+    registry = data.get("workspace", {})
+    schema = data.get("registry_schema")
+    if not isinstance(registry, dict) or registry.get("root", ".") != ".":
+        raise ValueError("The existing Project Insight manifest has an incompatible workspace root.")
+    if schema is not None:
+        if (type(schema) is not int or schema != REGISTRY_SCHEMA
+                or not re.fullmatch(r"[a-f0-9]{32}", str(registry.get("id")))):
+            raise ValueError("The existing Project Insight registry has an incompatible schema or workspace identity.")
+        parts = path_parts(registry.get("output"))
+        if root is not None and (safe_join(root, "/".join(parts)) != output):
+            raise ValueError("The registry output does not match the selected workspace and destination.")
+    validate_components(data, root, output)
+    if not isinstance(data.get("analysis_history", []), list):
+        raise ValueError("The existing Project Insight registry has invalid analysis history.")
     files = data["files"]
-    for rel, metadata in files.items():
+    manuals = data.get("manual_artifacts", {})
+    if not isinstance(manuals, dict) or files.keys() & manuals.keys():
+        raise ValueError("The existing Project Insight manifest has invalid manual artifact records.")
+    seen = set()
+    for rel, metadata in (*files.items(), *manuals.items()):
         if (not re.fullmatch(r"(?:(?:[a-zA-Z0-9_-]{1,80}/)?(?:reports/[^/]+\.md|"
-                             r"diagrams/[^/]+\.(?:mmd|drawio|svg|png)|"
+                             r"diagrams/(?:traces/[^/]+/)?[^/]+\.(?:mmd|drawio|svg|png)|"
                              r"traces/[^/]+/(?:report\.md|flow(?:-\d+)?\.(?:mmd|drawio|svg|png))|"
                              r"evidence/source-references\.json)|README\.md)", rel)
                 or not isinstance(metadata, dict) or not isinstance(metadata.get("section"), str)
                 or not HASH.fullmatch(str(metadata.get("digest")))):
             raise ValueError("The existing Project Insight manifest has invalid file ownership records.")
-        path_parts(rel)
+        normalized = "/".join(path_parts(rel)).casefold()
+        if normalized in seen:
+            raise ValueError("The existing Project Insight manifest has colliding artifact paths.")
+        seen.add(normalized)
+        safe_join(output, rel)
+        sources = metadata.get("sources", {})
+        if not isinstance(sources, dict):
+            raise ValueError("The existing Project Insight manifest has invalid source fingerprints.")
+        for source in sources:
+            path_parts(source)
     return data, files
 
 
+def validate_components(data, root, output):
+    components = data.get("components", [])
+    if not isinstance(components, list):
+        raise ValueError("The existing Project Insight registry has invalid components.")
+    ids, paths = set(), set()
+    for item in components:
+        if not isinstance(item, dict):
+            raise ValueError("The existing Project Insight registry has an invalid component record.")
+        key = item.get("id")
+        name = item.get("name")
+        if (not isinstance(key, str) or not COMPONENT_ID.fullmatch(key) or key.upper() in RESERVED
+                or key.casefold() in RESERVED_IDS or key.casefold() in ids
+                or not isinstance(name, str) or not name.strip() or any(ord(c) < 32 for c in name)
+                or item.get("kind") not in KINDS):
+            raise ValueError("The existing Project Insight registry has an invalid component identity.")
+        location = "/".join(path_parts(item.get("path"), dot=True)) or "."
+        path_key = os.path.normcase(location)
+        if location != item["path"] or path_key in paths:
+            raise ValueError("The existing Project Insight registry has an invalid component source path.")
+        ids.add(key.casefold())
+        paths.add(path_key)
+        prefix = item.get("prefix")
+        if prefix not in {"", "system", key} or item.get("evidence_path") != (f"{prefix}/{EVIDENCE}" if prefix else EVIDENCE):
+            raise ValueError("The existing Project Insight registry has an invalid component documentation path.")
+        safe_join(output, prefix or ".", dot=True)
+        evidence = item.get("evidence")
+        if not isinstance(evidence, list):
+            raise ValueError("The existing Project Insight registry has invalid component evidence.")
+        for relative in (location, *evidence, item.get("git_root") or "."):
+            parts = path_parts(relative, dot=True)
+            if any(part.lower() in EXCLUDED for part in parts):
+                raise ValueError("Registered component paths must refer to project source.")
+            if root is not None and within(output, safe_join(root, relative, dot=True)):
+                raise ValueError("A registered component path is inside the documentation directory.")
+
+
+def registry_metadata(root, output, data, project, run, stamp, sections, scope):
+    identity_source = data
+    if not data.get("registry_schema") and output != root / DEFAULT_OUTPUT:
+        try:
+            default = output_path(root, {"output": DEFAULT_OUTPUT})
+            identity_source, _ = inventory(default, root=root)
+        except (ValueError, OSError):
+            pass  # An explicitly selected custom output can have its own valid registry.
+    workspace_id = (identity_source["workspace"]["id"] if identity_source.get("registry_schema") else
+                    uuid.uuid5(uuid.NAMESPACE_URL, root.as_uri()).hex)
+    history = data.get("analysis_history", [])
+    if not history and data.get("run") and data.get("generation_timestamp"):
+        history = [{"run": data["run"], "timestamp": data["generation_timestamp"],
+                    "sections": data.get("selected_analysis_options", []), "scope": data.get("analysis_scope", ".")}]
+    return {
+        "registry_schema": REGISTRY_SCHEMA,
+        "workspace": {"id": workspace_id, "name": project, "root": ".",
+                      "output": output.relative_to(root).as_posix()},
+        "analysis_history": [*history, {
+            "run": run, "timestamp": stamp, "sections": sections, "scope": scope,
+        }],
+    }
+
+
 def managed_root(path):
+    if not path.is_dir() or linked(path):
+        return False
     manifest = path / MANIFEST
     if linked(manifest) or not manifest.is_file():
         return False
@@ -200,18 +347,19 @@ def glob_match(relative, pattern):
     return any(match(rules, components[:length]) for length in range(1, len(components) + 1))
 
 
+def generated_path(root, output, path):
+    if within(output, path) or any(part.lower() in EXCLUDED for part in path.relative_to(root).parts):
+        return True
+    return any(managed_root(parent) for parent in (path, *path.parents) if parent != root and within(root, parent))
+
+
 def source_path(root, output, relative, excludes):
     path = safe_join(root, relative)
-    parts = path.relative_to(root).parts
-    if within(output, path) or any(part.lower() in EXCLUDED for part in parts):
+    if generated_path(root, output, path):
         raise ValueError(f"Evidence must reference project source: {relative!r}.")
+    parts = path.relative_to(root).parts
     if any(glob_match("/".join(parts), pattern) for pattern in excludes):
         raise ValueError(f"Evidence path was excluded: {relative!r}.")
-    for parent in path.parents:
-        if parent == root:
-            break
-        if managed_root(parent):
-            raise ValueError(f"Evidence crosses an excluded documentation boundary: {relative!r}.")
     name = path.name.lower()
     if (name.startswith(".env") and not name.endswith((".example", ".sample", ".template"))
             or name in {".netrc", ".npmrc", "credentials", "id_rsa", "id_ed25519"}

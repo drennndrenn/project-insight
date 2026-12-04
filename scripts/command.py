@@ -4,7 +4,7 @@ import re
 import unicodedata
 from pathlib import PureWindowsPath
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 SKILL = "$project-insight"
 EXAMPLE = '$project-insight --data --type=dfd --level=1'
 STANDARD = dict(zip(
@@ -217,13 +217,13 @@ def routes(parsed, inventory):
         if section == "trace":
             trace = slug(options["trace"])
             prior = [meta.get("subject") for rel, meta in inventory.items()
-                     if rel.startswith(f"traces/{trace}/")]
+                     if rel.startswith((f"traces/{trace}/", f"diagrams/traces/{trace}/"))]
             if any(subject != options["trace"] for subject in prior):
                 import hashlib
                 suffix = hashlib.sha256(options["trace"].encode()).hexdigest()[:10]
                 trace = f"{trace}-{suffix}"
-            base = f"traces/{trace}"
-            report = f"{base}/report.md"
+            report = f"traces/{trace}/report.md"
+            base = f"diagrams/traces/{trace}"
         else:
             base = "diagrams"
             stem = STANDARD.get(section) or ADVANCED[section]
