@@ -1,6 +1,7 @@
 """Workspace boundaries, read-only Git metadata, and managed inventory."""
 
 import fnmatch
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
 import uuid
 
 from command import RESERVED, path_parts
@@ -44,6 +46,21 @@ def digest(blob):
 
 def file_digest(path):
     return digest(path.read_bytes())
+
+
+@contextmanager
+def save_lock(path):
+    key = digest(os.path.normcase(str(path)).encode())
+    lock = Path(tempfile.gettempdir()) / f"project-insight-{key}.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise ValueError(f"Another Project Insight save is using {path.name!r}. Retry after it completes.") from None
+    try:
+        os.close(fd)
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def secret_guard(data):
@@ -151,7 +168,7 @@ def workspace(cwd, explicit, active=None, *, git_fallback=True, selected_output=
         elif explicit is not None:
             root = safe_join(cwd, candidate, dot=True).resolve(strict=True)
         else:
-            raise ValueError("Provide the absolute active Codex workspace root.")
+            raise ValueError("Provide the absolute active workspace root.")
         if not root.is_dir() or (explicit is None and not within(root, cwd)):
             raise ValueError("The active Codex workspace must contain the working directory.")
     if explicit is None:

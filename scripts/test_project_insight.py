@@ -9,12 +9,14 @@ import struct
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import zlib
 
 sys.dont_write_bytecode = True
 
 from command import DEFAULT, DIAGRAMS, STANDARD, TYPES, parse, routes
 from project_insight import dispatch
+from workspace import save_lock
 
 README = "README.md"
 REPORT = "reports/data-flow.md"
@@ -60,6 +62,13 @@ class Syntax(unittest.TestCase):
             self.assertTrue(next(iter(route.values()))["diagrams"], kind)
         c4 = routes(parse("$project-insight --architecture --type=c4 --level=1"), {})
         self.assertEqual(c4["architecture"]["diagrams"][0]["requested"], "diagrams/system-context.png")
+
+    def test_claude_prefix_preserves_options_and_errors(self):
+        options = ' --trace="Submit order" --depth=deep --output="docs/system analysis"'
+        self.assertEqual(parse("/project-insight" + options), parse("$project-insight" + options))
+        self.assertEqual(parse("/project-insight --help")["special"], "help")
+        with self.assertRaisesRegex(ValueError, "Option --dta is unknown"):
+            parse("/project-insight --dta")
 
     def test_invalid_options_fail_before_workspace_access(self):
         invalid = [
@@ -260,6 +269,111 @@ class Files(unittest.TestCase):
         manifest = json.loads((self.output / "manifest.json").read_text())
         self.assertTrue(manifest["working_tree_contains_changes"])
         self.assertEqual(manifest["git_revision"], head)
+
+
+@unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+class GitOutput(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.ignore = self.root / ".gitignore"
+        self.git("init", "-q")
+        (self.root / "intake.py").write_text("def intake(): pass\n", encoding="utf-8")
+
+    def git(self, *args, cwd=None, check=True):
+        return subprocess.run(["git", "-C", str(cwd or self.root), *args], check=check, capture_output=True)
+
+    def call(self, action="save", options="--tools", cwd=None, **fields):
+        artifacts = {TOOLS: DOC}
+        evidence = [{"claim": "Intake exists.", "status": "VERIFIED", "path": "intake.py", "artifacts": [TOOLS]}]
+        return dispatch({"action": action, "command": "/project-insight " + options, "cwd": str(cwd or self.root),
+                         "artifacts": artifacts, "evidence": evidence, **fields})
+
+    def test_default_and_custom_rules_are_literal_and_idempotent(self):
+        unchanged = b"# Existing rules\r\n/cache/"
+        self.ignore.write_bytes(unchanged)
+        self.assertEqual(self.call()["gitignore"], "added")
+        self.assertEqual(self.call()["gitignore"], "already ignored")
+        options = '--tools --output="docs/system analysis [draft]"'
+        self.assertEqual(self.call(options=options)["gitignore"], "added")
+        self.assertEqual(self.call(options=options)["gitignore"], "already ignored")
+        self.assertEqual(self.ignore.read_bytes(), unchanged + b"\r\n/project-insight/\r\n"
+                         b"/docs/system analysis \\[draft\\]/\r\n")
+        for relative in ("project-insight/manifest.json", "docs/system analysis [draft]/manifest.json"):
+            self.git("check-ignore", "--", relative)
+        for neighbor in ("another/project-insight/manifest.json", "docs/system analysis d/manifest.json"):
+            self.assertEqual(self.git("check-ignore", "--", neighbor, check=False).returncode, 1)
+        self.assertEqual(self.git("ls-files").stdout, b"")
+        self.assertEqual(self.call("resolve", "--list")["inventory"][TOOLS], "generated; verification pending")
+
+    def test_subdirectory_scope_keeps_ignore_rule_inside_workspace(self):
+        repo_ignore = b"/cache/\n"
+        self.ignore.write_bytes(repo_ignore)
+        app = self.root / "apps/intake"
+        app.mkdir(parents=True)
+        (app / "intake.py").write_text("def intake(): pass\n", encoding="utf-8")
+        self.assertEqual(self.call(workspace=str(app), cwd=app)["gitignore"], "added")
+        self.assertEqual((app / ".gitignore").read_bytes(), b"/project-insight/\n")
+        self.assertEqual(self.ignore.read_bytes(), repo_ignore)
+        self.git("check-ignore", "--", "apps/intake/project-insight/manifest.json")
+
+    def test_tracked_or_unrelated_output_stops_before_writing(self):
+        self.ignore.write_bytes(b"/cache/\n")
+        output = self.root / "docs"
+        output.mkdir()
+        notes = output / "notes.txt"
+        notes.write_text("Keep visible", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unrelated files"):
+            self.call(options="--tools --output=docs")
+        self.git("add", "docs/notes.txt")
+        with self.assertRaisesRegex(ValueError, "contains tracked files"):
+            self.call(options="--tools --output=docs")
+        self.assertEqual(self.ignore.read_bytes(), b"/cache/\n")
+        self.assertEqual(notes.read_text(), "Keep visible")
+        self.assertFalse((output / "manifest.json").exists())
+
+    def test_first_save_failure_rolls_back_ignore_edit(self):
+        for old in (None, b"/cache/"):
+            if old is not None:
+                self.ignore.write_bytes(old)
+            with patch("project_insight.apply_output", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    self.call()
+            if old is None:
+                self.assertFalse(self.ignore.exists())
+            else:
+                self.assertEqual(self.ignore.read_bytes(), old)
+            self.assertFalse((self.root / "project-insight").exists())
+
+    def test_failed_save_preserves_a_concurrent_user_edit(self):
+        def edit_then_fail(*args):
+            self.ignore.write_bytes(self.ignore.read_bytes() + b"/user-rule/\n")
+            raise OSError("write failed")
+
+        with patch("project_insight.apply_output", side_effect=edit_then_fail):
+            with self.assertRaisesRegex(OSError, "gitignore also changed"):
+                self.call()
+        self.assertTrue(self.ignore.read_bytes().endswith(b"/user-rule/\n"))
+
+    def test_an_existing_effective_rule_stays_byte_identical(self):
+        old = b"# Keep private output here\n/private-docs/"
+        self.ignore.write_bytes(old)
+        result = self.call(options="--tools --output=private-docs/insight")
+        self.assertEqual(result["gitignore"], "already ignored")
+        self.assertEqual(self.ignore.read_bytes(), old)
+
+    def test_read_only_and_noop_migration_leave_gitignore_absent(self):
+        for options in ("--help", "--version", "--list", "--tools --no-save", "--migrate --dry-run"):
+            self.call("resolve", options)
+        self.assertEqual(self.call(options="--migrate")["written"], [])
+        self.assertFalse(self.ignore.exists())
+
+    def test_concurrent_destinations_share_gitignore_lock(self):
+        with save_lock(self.ignore), self.assertRaisesRegex(ValueError, "Another Project Insight save"):
+            self.call(options="--tools --output=docs/insight")
+        self.assertFalse(self.ignore.exists())
+        self.assertFalse((self.root / "docs").exists())
 
 
 class ComponentWorkspace(unittest.TestCase):

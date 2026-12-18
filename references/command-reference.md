@@ -1,6 +1,6 @@
 # Project Insight command reference
 
-Start a Codex prompt with `$project-insight`. These options belong in the prompt. Use any order, combine compatible selectors, and quote values with spaces. Options with values accept `--key=value` or `--key value`. Repeated selectors deduplicate. Repeat --exclude as needed. Invalid commands return an error and corrected example before analysis.
+Start with `$project-insight` in Codex or `/project-insight` in Claude Code. In Gemini CLI, ask to use Project Insight and include the options in the prompt. Use any order, combine compatible selectors, and quote values with spaces. Options with values accept `--key=value` or `--key value`. Repeated selectors deduplicate. Repeat `--exclude` as needed. Invalid commands return an error and corrected example before analysis.
 
 Defaults are overview, architecture, tools, data, features and structure. Audience is developer, depth standard, output both, diagrams PNG, direction TB, scope the active workspace and language English. Evidence and static source inspection are required. Results save to one `project-insight/` directory at the workspace root.
 
@@ -100,8 +100,8 @@ Select at most one output mode. Text and table reject diagram modifiers. An expl
 | --focus="subject" | Prioritize the named component, entity or process |
 | --exclude="path-or-pattern" | Relative path or glob. Repeat as needed. Bare patterns match a path component. Double star spans directories. |
 | --language="language" | Documentation language. Preserve source identifiers and technology names. |
-| --output="relative/path" | Select a custom workspace-relative destination for this invocation. Request it again to reuse its registry. Ordinary commands continue to use the default. |
-| --no-save | Return results in Codex without creating documentation. With --output, only --verify and --refresh may read prior documentation from that destination. |
+| --output="relative/path" | Select a dedicated workspace-relative destination for this invocation. Saving in Git excludes that directory through `.gitignore`. Request the same path again to reuse its registry. |
+| --no-save | Return results in chat without writing documentation or `.gitignore`. With --output, only --verify and --refresh may read prior documentation from that destination. |
 | --refresh | Reinspect the selected analysis and archive replaced records when saving. Without selectors, regenerate previously known standard sections or use the defaults. |
 | --evidence | Expand source locators and evidence tables. Evidence is collected in every analysis. |
 | --list | List managed files and known freshness. Use with workspace and output overrides as needed. |

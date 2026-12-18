@@ -4,7 +4,7 @@ import re
 import unicodedata
 from pathlib import PureWindowsPath
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SKILL = "$project-insight"
 EXAMPLE = '$project-insight --data --type=dfd --level=1'
 STANDARD = dict(zip(
@@ -100,8 +100,8 @@ def tokens(command):
 
 def parse(command):
     words = tokens(command)
-    if not words or words[0] != SKILL:
-        raise ValueError(f"Start the prompt command with {SKILL}.")
+    if not words or words[0] not in {SKILL, "/project-insight"}:
+        raise ValueError(f"Start the prompt command with {SKILL} or /project-insight.")
     options = {}
     index = 1
     while index < len(words):

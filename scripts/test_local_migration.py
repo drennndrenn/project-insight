@@ -2,6 +2,8 @@
 
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -97,6 +99,18 @@ class Migration(unittest.TestCase):
         copies = list((self.output / "history").glob(f"legacy-*/{OLDER}"))
         self.assertEqual([copy.read_bytes() for copy in copies], [(self.legacy / OLDER).read_bytes()])
         self.assertEqual(self.run_migration(dry_run=False)["written"], [])
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_git_excludes_only_the_written_migration_destination(self):
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True, capture_output=True)
+        ignore = self.root / ".gitignore"
+        self.run_migration(dry_run=True)
+        self.assertFalse(ignore.exists())
+        self.assertEqual(self.run_migration(dry_run=False)["gitignore"], "added")
+        self.assertEqual(ignore.read_bytes(), b"/project-insight/\n")
+        self.assertTrue(self.legacy.exists())
+        self.assertEqual(self.run_migration(dry_run=False)["written"], [])
+        self.assertEqual(ignore.read_bytes(), b"/project-insight/\n")
 
     def test_collision_preserves_destination_and_archives_legacy_copy(self):
         dest = self.output / "api" / DIAGRAM

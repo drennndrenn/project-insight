@@ -27,11 +27,27 @@ const encode = text => {
     return btoa(binary);
 };
 async function draw() {
-    mermaid.initialize({startOnLoad: false, securityLevel: 'strict', htmlLabels: false,
-                        suppressErrorRendering: true, flowchart: {htmlLabels: false},
-                        themeVariables: {fontFamily: 'system-ui, sans-serif', fontSize: '16px'},
-                        themeCSS: '.edgeLabel rect { fill: #fff !important; opacity: 1 !important; ' +
-                                  'stroke: #fff; stroke-width: 4px; stroke-linejoin: round; }'});
+    mermaid.initialize({
+        startOnLoad: false, securityLevel: 'strict', htmlLabels: false, suppressErrorRendering: true,
+        theme: 'base',
+        themeVariables: {
+            fontFamily: 'system-ui, sans-serif', fontSize: '16px', background: '#ffffff',
+            primaryColor: '#eaf2fa', primaryTextColor: '#172b41', primaryBorderColor: '#526c87',
+            secondaryColor: '#e6f4ef', tertiaryColor: '#f1f4f8', textColor: '#172b41',
+            lineColor: '#52657b', edgeLabelBackground: '#ffffff',
+            clusterBkg: '#f6f8fc', clusterBorder: '#73849b',
+            actorBkg: '#eaf2fa', actorBorder: '#526c87', actorTextColor: '#172b41',
+            signalColor: '#52657b', signalTextColor: '#172b41',
+            activationBkgColor: '#d6e9f8', activationBorderColor: '#526c87',
+            noteBkgColor: '#fff3d5', noteBorderColor: '#8c691e', noteTextColor: '#382b13',
+        },
+        flowchart: {htmlLabels: false, nodeSpacing: 38, rankSpacing: 54, wrappingWidth: 220, diagramPadding: 24},
+        sequence: {actorMargin: 96, messageMargin: 44, mirrorActors: false, wrap: true},
+        themeCSS: '.edgeLabel rect { fill: #fff !important; opacity: 1 !important; ' +
+                  'stroke: #fff; stroke-width: 4px; stroke-linejoin: round; } ' +
+                  '.messageText { paint-order: stroke; stroke: #fff !important; ' +
+                  'stroke-width: 4px; stroke-linejoin: round; }',
+    });
     const {svg} = await mermaid.render('insight-diagram', request.source);
     if (request.format === 'svg') {
         result.textContent = encode(svg);
@@ -43,14 +59,20 @@ async function draw() {
     if (box.length !== 4 || !box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0) {
         throw new Error('Mermaid did not report a usable drawing size');
     }
-    // Rasterize the SVG at its final size so text stays sharp at 2x.
-    const scale = 2;
-    const margin = 16 * scale;
+    // Keep a single detailed view. Use up to 2x density while it fits the raster budget.
+    const padding = 24;
+    const maxSide = 8192;
+    const maxPixels = 16000000;
+    const paddedWidth = box[2] + 2 * padding;
+    const paddedHeight = box[3] + 2 * padding;
+    const scale = Math.max(1, Math.min(2, (maxSide - 2) / Math.max(paddedWidth, paddedHeight),
+        Math.sqrt(maxPixels / ((paddedWidth + 2) * (paddedHeight + 2)))));
+    const margin = Math.floor(padding * scale);
     const width = Math.ceil(box[2] * scale);
     const height = Math.ceil(box[3] * scale);
     const canvasWidth = width + 2 * margin;
     const canvasHeight = height + 2 * margin;
-    if (canvasWidth > 8192 || canvasHeight > 8192 || canvasWidth * canvasHeight > 16000000) {
+    if (canvasWidth > maxSide || canvasHeight > maxSide || canvasWidth * canvasHeight > maxPixels) {
         throw new RangeError('Diagram exceeds the local raster size limit');
     }
     element.setAttribute('width', width);
@@ -104,7 +126,7 @@ def render(payload):
     if marker.group(1):
         category = base64.b64decode(encoded).decode().partition(":")[0]
         if category == "RangeError":
-            raise ValueError("The diagram exceeds the local PNG size limit. Split it into smaller diagrams or preserve the Mermaid source as fallback.")
+            raise ValueError("The diagram exceeds the local PNG size limit. Preserve the complete Mermaid source as fallback or use SVG when requested.")
         error = category if category in {"TypeError", "SecurityError", "EncodingError"} else "syntax or rendering error"
         raise ValueError(f"Browser rendering failed ({error}). Preserve the Mermaid source as fallback.")
     content = {"base64": encoded} if kind == "png" else base64.b64decode(encoded).decode()

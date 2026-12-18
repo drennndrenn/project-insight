@@ -281,7 +281,7 @@ def linked_by_prior_report(output, retired, changes, files):
     return False
 
 
-def replace_atomic(target, blob):
+def replace_atomic(target, blob, *, mode=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".insight-", dir=target.parent)
     try:
@@ -289,6 +289,8 @@ def replace_atomic(target, blob):
             handle.write(blob)
             handle.flush()
             os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
         os.replace(temporary, target)
     finally:
         Path(temporary).unlink(missing_ok=True)

@@ -1,19 +1,18 @@
 """JSON protocol used internally by the installed Project Insight skill."""
 
 import json
-import os
 from pathlib import Path
 import sys
-import tempfile
 
 sys.dont_write_bytecode = True
 
 from artifacts import apply_output, publish
 from command import EXAMPLE, VERSION, parse
 from components import describe, legacy_roots, plan_for, targets
+from ignore_output import protect_output
 from workspace import (
     DEFAULT_OUTPUT, MANIFEST, digest, file_digest, freshness, generated_path, git_state, inventory, json_bytes,
-    output_path, revision_pair, safe_join, secret_guard, within, workspace,
+    output_path, revision_pair, safe_join, save_lock, secret_guard, within, workspace,
 )
 
 
@@ -167,31 +166,32 @@ def response(context, data, files):
 
 
 def save(payload, context):
-    output = context["output"]
-    lock_name = f"project-insight-{digest(os.path.normcase(str(output)).encode())}.lock"
-    lock = Path(tempfile.gettempdir()) / lock_name
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise ValueError("This destination is locked by another Project Insight save. Retry after it completes.") from None
-    try:
-        os.close(fd)
+    root, output = context["root"], context["output"]
+    with save_lock(output):
         data, files = inspect(payload, context)
-        if "routing" in payload and payload["routing"] != context["routing"]:
+        routing = context["routing"]
+        if payload.get("routing", routing) != routing:
             raise ValueError("Workspace or artifact routing changed after planning. Resolve again before saving.")
         if context["parsed"]["special"] == "migrate":
             from local_migration import migrate
-            return migrate(context, data, files, False)
-        context["working_tree_dirty"] = git_state(context["repo"], context["root"])["dirty"]
-        manifest = safe_join(output, MANIFEST)
-        prior = manifest.read_bytes() if data else None
-        changes, originals, run, limitations = publish(payload, context)
-        archive = apply_output(output, changes, originals, prior, run)
-        return {"workspace": str(context["root"]), "output_path": str(output),
-                "written": sorted(key for key, value in changes.items() if value is not None),
-                "archived": archive, "limitations": limitations}
-    finally:
-        lock.unlink(missing_ok=True)
+            preview = migrate(context, data, files, True)
+            if not preview["planned"]:
+                return {**preview, "dry_run": False}
+        with protect_output(root, output, data, files) as ignore_status:
+            if ignore_status == "added":
+                data, files = inspect(payload, context)
+                if context["routing"] != routing:
+                    raise ValueError("Artifact routing changed during the save. Resolve again before saving.")
+            if context["parsed"]["special"] == "migrate":
+                return {**migrate(context, data, files, False), "gitignore": ignore_status}
+            context["working_tree_dirty"] = git_state(context["repo"], root)["dirty"]
+            manifest = safe_join(output, MANIFEST)
+            prior = manifest.read_bytes() if data else None
+            changes, originals, run, limitations = publish(payload, context)
+            archive = apply_output(output, changes, originals, prior, run)
+            return {"workspace": str(root), "output_path": str(output),
+                    "written": sorted(key for key, value in changes.items() if value is not None),
+                    "archived": archive, "limitations": limitations, "gitignore": ignore_status}
 
 
 def dispatch(payload):
