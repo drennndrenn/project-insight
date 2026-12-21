@@ -17,6 +17,7 @@ STANDARD = dict(zip(
 ))
 DEFAULT = ["overview", "architecture", "tools", "data", "features", "structure"]
 ADVANCED = {"changes": "changes", "compare": "comparison", "verify": "verification"}
+ANALYSIS_NOTES = "reports/analysis-notes.md"
 DIAGRAMS = {
     "architecture": ("system-context", "system-architecture"),
     "data": ("data-flow",), "database": ("database-erd",), "api": ("api-sequence",),
@@ -201,12 +202,11 @@ def slug(subject):
     return base
 
 
-def routes(parsed, inventory):
+def routes(parsed, inventory, prior_note_sections=()):
     options, mode = parsed["options"], parsed["mode"]
+    prior_sections = {meta["section"] for meta in inventory.values()} | set(prior_note_sections)
     sections = parsed["sections"] or [
-        section for section in STANDARD if any(
-            meta["section"] == section for meta in inventory.values()
-        )
+        section for section in STANDARD if section in prior_sections
     ] or DEFAULT[:]
     kind = options.get("type")
     eligible = set(TYPES[kind].split()) if kind else None
@@ -244,5 +244,7 @@ def routes(parsed, inventory):
                 diagrams.append({"requested": f"{base}/{name}.{ext}",
                                  "fallback": f"{base}/{name}.mmd" if fmt in {"svg", "png"} else None,
                                  "keep_source": bool(options.get("keep-source"))})
-        plan[section] = {"report": report if mode != "diagram" else None, "diagrams": diagrams}
+        if mode == "diagram":
+            report = None if diagrams else ANALYSIS_NOTES
+        plan[section] = {"report": report, "diagrams": diagrams}
     return plan

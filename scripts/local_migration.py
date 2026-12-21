@@ -136,6 +136,11 @@ def source_metadata(metadata, component, base, origin, raw_digest, blob):
     if metadata.get("component"):
         entry["migration_component"] = metadata["component"]
     entry["component"] = component["id"]
+    if "sections_by_component" in entry:
+        sections = dict.fromkeys(
+            section for covered in entry["sections_by_component"].values() for section in covered
+        )
+        entry["sections_by_component"] = {component["id"]: list(sections)}
     entry["digest"] = digest(blob)
     entry["migration_origin"] = origin
     entry["migration_digest"] = raw_digest

@@ -59,7 +59,7 @@ All does not select targeted or Git routes. Combine them explicitly when require
 | Option | Values and behavior |
 | --- | --- |
 | --text | Markdown reports, no diagram files or embedded Mermaid |
-| --diagram | Diagrams with metadata and evidence, no full reports. Explain routes without meaningful diagrams. |
+| --diagram | Diagrams with metadata and evidence. Sections without a diagram route share one Markdown report at `reports/analysis-notes.md` under the selected output root. |
 | --both | Markdown reports and applicable diagrams |
 | --table | Table-oriented Markdown, no diagram files or embedded Mermaid |
 | --format=png\|mermaid\|svg\|drawio | PNG is the default. Mermaid saves source and Draw.io saves editable XML. PNG and SVG use an available offline renderer, with Mermaid fallback when rendering fails. |
@@ -122,6 +122,7 @@ $project-insight --improve --scope="admin_dashboard"
 $project-insight --data
 $project-insight --architecture --data --tools
 $project-insight --architecture --diagram --audience=client
+$project-insight --overview --architecture --data --users --setup --diagram --format=png
 $project-insight --data --keep-source
 $project-insight --data --format=mermaid
 $project-insight --data --type=dfd --level=1 --both

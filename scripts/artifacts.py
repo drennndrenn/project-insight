@@ -13,9 +13,9 @@ from xml.etree import ElementTree
 import zlib
 from urllib.parse import quote
 
-from command import VERSION, path_parts
+from command import ANALYSIS_NOTES, VERSION, path_parts
 from workspace import (
-    INDEX, MANIFEST, OWNER, digest, file_digest, freshness, json_bytes,
+    EVIDENCE, INDEX, MANIFEST, OWNER, artifact_git, digest, file_digest, freshness, json_bytes,
     read_json, registry_metadata, safe_join, secret_guard, source_path,
 )
 
@@ -132,18 +132,22 @@ def variants(diagram, artifacts):
                "fallback": f"{stem}-{number}.mmd" if fallback else None}
 
 
-def eligible(plan, artifacts, mode):
+def eligible(plan, artifacts):
     if not isinstance(artifacts, dict):
         raise ValueError("artifacts must map planned relative paths to content.")
     ownership = {}
     omissions, rendering, links = [], {}, {}
-    for section, paths in plan.items():
-        if paths["report"]:
-            ownership[paths["report"]] = paths
-            if paths["report"] not in artifacts:
-                raise ValueError(f"Missing requested report {paths['report']}.")
-        if mode == "diagram" and not paths["diagrams"]:
-            omissions.append(f"{section}: no diagram route for this selection.")
+    for paths in plan.values():
+        report = paths["report"]
+        if report and report not in artifacts:
+            raise ValueError(f"Missing requested report {report}.")
+        if report == ANALYSIS_NOTES:
+            shared = ownership.setdefault(report, {
+                "section": "analysis-notes", "evidence_path": EVIDENCE, "sections_by_component": {},
+            })
+            shared["sections_by_component"].setdefault(paths["component"], []).append(paths["section"])
+        elif report:
+            ownership[report] = paths
         for variant in (part for diagram in paths["diagrams"] for part in variants(diagram, artifacts)):
             requested, fallback = variant["requested"], variant["fallback"]
             ownership[requested] = paths
@@ -348,7 +352,7 @@ def publish(payload, context):
     manifest, current_files = context["inventory"]()
     files = {key: dict(value) for key, value in current_files.items()}
     raw = payload.get("artifacts", {})
-    ownership, omissions, rendering, links = eligible(plan, raw, mode)
+    ownership, omissions, rendering, links = eligible(plan, raw)
     limitations = list_strings(payload.get("limitations", []), "limitations") + context["limitations"] + omissions
     questions = list_strings(payload.get("questions", []), "questions")
     if not raw and not limitations:
@@ -362,7 +366,8 @@ def publish(payload, context):
     for relative, verdict in verdicts.items():
         if relative not in files or files[relative]["section"] == "metadata":
             raise ValueError("Verification may reference only previously managed reports or diagrams.")
-        if options["scope"] != "." and files[relative].get("component") not in verify_components:
+        covered_components = files[relative].get("sections_by_component", [files[relative].get("component")])
+        if options["scope"] != "." and not verify_components.issuperset(covered_components):
             raise ValueError("Verification is limited to the selected components.")
         target = safe_join(output, relative)
         if verdict == "verified" and (
@@ -419,23 +424,32 @@ def publish(payload, context):
                 if not source.is_file():
                     raise ValueError("A report with missing source citations cannot be marked verified.")
                 files[relative]["sources"][locator] = file_digest(source)
-            files[relative]["git"] = context["component_git"].get(files[relative].get("component"), state)
+            files[relative]["git"] = artifact_git(files[relative], state, context["component_git"])
     profile = {key: options[key] for key in ("audience", "depth", "scope", "language", "format")}
     for relative, blob in changes.items():
         route = ownership[relative]
-        component = route["component"]
-        members = context["component_plans"][component].get("members", [component])
+        component = route.get("component")
+        covered = route.get("sections_by_component", {component: [route["section"]]})
+        members = {
+            member
+            for component_id in covered
+            for member in context["component_plans"][component_id].get("members", [component_id])
+        }
         generation_revisions = {member: context["component_git"].get(member, state)["revision"] for member in members}
         files[relative] = {
             "section": route["section"], "component": component, "timestamp": stamp, "run": run,
-            "digest": digest(blob), "profile": profile, "git": context["component_git"].get(component, state),
+            "digest": digest(blob), "profile": profile, "git": artifact_git(route, state, context["component_git"]),
             "sources": hashes[relative], "evidence": route["evidence_path"],
             "source_revisions": generation_revisions,
             "verification": "generated; verification pending",
         }
-        if route["section"] == "compare":
-            files[relative]["comparison_commits"] = {member: context["comparison_commits_by_component"][member]
-                                                       for member in members if member in context["comparison_commits_by_component"]}
+        if "sections_by_component" in route:
+            files[relative]["sections_by_component"] = covered
+        if any("compare" in sections for sections in covered.values()):
+            files[relative]["comparison_commits"] = {
+                member: pair for member, pair in context["comparison_commits_by_component"].items()
+                if member in members
+            }
         if not relative.endswith(".md"):
             suffix = Path(relative).suffix[1:]
             files[relative]["artifact_format"] = "mermaid" if suffix == "mmd" else suffix
@@ -488,7 +502,10 @@ def publish(payload, context):
         statuses[relative] = ("missing" if not path.is_file() else "migrated manual (protected)"
                               if file_digest(path) == item["digest"] else "manually changed")
     prior_components = {component["id"]: component for component in manifest.get("components", [])}
-    generated = {route["component"] for path, route in ownership.items() if path in raw}
+    generated = {
+        component_id for path, route in ownership.items() if path in raw
+        for component_id in route.get("sections_by_component", [route.get("component")])
+    }
     system_members = set(context["component_plans"].get("system", {}).get("members", []))
     components = []
     for item in context["components"]:

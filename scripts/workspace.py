@@ -430,6 +430,12 @@ def git_state(repo, root, output=None):
     return {"revision": revision, "dirty": bool(status), "status_fingerprint": digest(status)}
 
 
+def artifact_git(metadata, state, component_git):
+    if "sections_by_component" in metadata:
+        return {key: component_git.get(key, state) for key in metadata["sections_by_component"]}
+    return component_git.get(metadata.get("component"), state)
+
+
 def freshness(root, output, files, state, excludes=(), *, component_git=None, legacy_system=False):
     result = {}
     fingerprints = {}
@@ -449,7 +455,7 @@ def freshness(root, output, files, state, excludes=(), *, component_git=None, le
         if meta.get("verification") == "stale":
             result[rel] = "stale"
             continue
-        if meta.get("git") != (component_git or {}).get(meta.get("component"), state):
+        if meta.get("git") != artifact_git(meta, state, component_git or {}):
             result[rel] = "potentially outdated"
             continue
         sources = meta.get("sources", {})

@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-from command import RESERVED, routes
+from command import ANALYSIS_NOTES, RESERVED, routes
 from workspace import (
     DEFAULT_OUTPUT, EVIDENCE, EXCLUDED, KINDS, RESERVED_IDS, digest, generated_path,
     inventory, linked, managed_root, repo_root, safe_join, source_path, within,
@@ -135,9 +135,14 @@ def plan_for(parsed, files, selected):
             if not sections:
                 continue
             command = {**parsed, "sections": sections}
-        plan = routes(command, own)
+        prior_note_sections = [
+            section
+            for meta in files.values()
+            for section in meta.get("sections_by_component", {}).get(item["id"], [])
+        ] if not command["sections"] else ()
+        plan = routes(command, own, prior_note_sections)
         for route in plan.values():
-            if route["report"]:
+            if route["report"] and route["report"] != ANALYSIS_NOTES:
                 route["report"] = prefix(base, route["report"])
             for diagram in route["diagrams"]:
                 for key in ("requested", "fallback"):

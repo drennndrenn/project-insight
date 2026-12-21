@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from urllib.parse import unquote
 
+from command import ANALYSIS_NOTES
 from test_project_insight import DOC, GRAPH, png_fixture
 
 
@@ -88,6 +89,29 @@ class PersistentWorkspace(unittest.TestCase):
                          *self.output.glob("*/traces/*/report.md")]:
             for href in re.findall(r"\]\(([^)]+)\)", document.read_text(encoding="utf-8")):
                 self.assertTrue((document.parent / unquote(href)).is_file(), (document, href))
+
+    def test_shared_diagram_report_spans_components_and_requires_full_verification_scope(self):
+        args = "--overview --setup --users --diagram"
+        doc = "# Analysis notes\n\n" + "\n\n".join(
+            f"## {item['name']}\n\n### Overview\n\n{item['kind']}\n\n### Setup\n\nSetup notes."
+            for item in self.components
+        )
+        result = self.generate(args, components=self.components, doc=doc)
+        self.assertEqual([path for path in result["written"] if path.endswith(".md")],
+                         ["README.md", ANALYSIS_NOTES])
+        self.assertEqual((self.output / ANALYSIS_NOTES).read_text(encoding="utf-8"), doc)
+        metadata = self.manifest()["files"][ANALYSIS_NOTES]
+        coverage = {item["name"]: ["overview", "setup"] for item in self.components}
+        self.assertEqual(metadata["sections_by_component"], coverage)
+        self.assertEqual(set(metadata["git"]), set(coverage))
+        self.assertEqual(metadata["evidence"], "evidence/source-references.json")
+        self.assert_links_exist()
+        self.generate("--verify --scope=backend", verification={ANALYSIS_NOTES: "verified"},
+                      failure="Verification is limited to the selected components")
+        self.generate("--verify", verification={ANALYSIS_NOTES: "verified"})
+        self.assertEqual(self.call("resolve", "--list")["inventory"][ANALYSIS_NOTES], "verified")
+        scoped = self.call("resolve", "--refresh --diagram --scope=backend")["plan"]
+        self.assertEqual(set(scoped), {"overview", "setup", "users"})
 
     @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
     def test_sequential_invocations_and_nested_git_restore_registry(self):

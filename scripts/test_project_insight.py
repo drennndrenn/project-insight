@@ -14,7 +14,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 
-from command import DEFAULT, DIAGRAMS, STANDARD, TYPES, parse, routes
+from command import ANALYSIS_NOTES, DEFAULT, DIAGRAMS, STANDARD, TYPES, parse, routes
 from project_insight import dispatch
 from workspace import save_lock
 
@@ -172,6 +172,52 @@ class Files(unittest.TestCase):
         self.assertNotIn("data-flow.png", (self.output / REPORT).read_text())
         plan = self.call("resolve", "--architecture --data --tools --text")["plan"]
         self.assertTrue(all(not item["diagrams"] for item in plan.values()))
+
+    def test_diagram_mode_saves_one_markdown_report_for_sections_without_diagrams(self):
+        args = "--overview --architecture --data --users --setup --diagram --format=png"
+        components = [{"path": ".", "name": "Client", "kind": "frontend", "evidence": ["intake.py"]}]
+        planned = self.call("resolve", args, components=components)
+        plan = planned["plan"]
+        self.assertEqual(plan["overview"]["report"], ANALYSIS_NOTES)
+        self.assertEqual(plan["setup"]["report"], ANALYSIS_NOTES)
+        self.assertTrue(all(plan[section]["report"] is None for section in ("architecture", "data", "users")))
+        artifacts = {diagram["requested"]: png_fixture() for item in plan.values() for diagram in item["diagrams"]}
+        self.assertEqual(len(artifacts), 4)
+        with self.assertRaisesRegex(ValueError, "Missing requested report"):
+            self.generate(args, artifacts, routing=planned["routing"], components=components)
+        doc = "# Analysis notes\n\n## Overview\n\nPublic site.\n\n## Setup\n\nRun the dev server.\n"
+        artifacts[ANALYSIS_NOTES] = doc
+        saved = self.generate(args, artifacts, routing=planned["routing"], components=components)
+        self.assertEqual({path for path in saved["written"] if path.endswith(".md")}, {README, ANALYSIS_NOTES})
+        self.assertFalse(saved["limitations"])
+        self.assertEqual((self.output / ANALYSIS_NOTES).read_text(encoding="utf-8"), doc)
+        manifest = json.loads((self.output / "manifest.json").read_bytes())
+        self.assertEqual(manifest["files"][ANALYSIS_NOTES]["sections_by_component"], {"system": ["overview", "setup"]})
+        self.assertIn(f"]({ANALYSIS_NOTES})", (self.output / README).read_text(encoding="utf-8"))
+        refreshed = self.call("resolve", "--refresh --diagram")["plan"]
+        self.assertEqual(set(refreshed), set(plan))
+
+    def test_diagram_mode_reports_text_only_and_type_excluded_sections(self):
+        doc = "# Notes\n\n## Setup\n\nConfiguration.\n"
+        self.generate("--setup --diagram --output=docs/insight", {ANALYSIS_NOTES: doc})
+        original = (self.root / "docs/insight" / ANALYSIS_NOTES).read_bytes()
+        args = "--architecture --setup --diagram --type=usecase --users --format=png --output=docs/insight"
+        diagram = "diagrams/user-interactions.mmd"
+        plan = self.call("resolve", args)["plan"]
+        self.assertEqual(plan["architecture"]["report"], ANALYSIS_NOTES)
+        self.assertIsNone(plan["users"]["report"])
+        saved = self.generate(args, {ANALYSIS_NOTES: doc + "\n## Architecture\n\nPublic views.\n", diagram: GRAPH})
+        archived = [path for path in saved["archived"] if path.endswith(ANALYSIS_NOTES)]
+        self.assertEqual(len(archived), 1)
+        self.assertEqual((self.root / "docs/insight" / archived[0]).read_bytes(), original)
+        self.assertTrue(any("rendering was not completed" in item for item in saved["limitations"]))
+        note = self.root / "docs/insight" / ANALYSIS_NOTES
+        note.write_text("Owner edit", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Protected manual or edited"):
+            self.generate(args, {ANALYSIS_NOTES: doc, diagram: GRAPH})
+        self.assertEqual(note.read_text(encoding="utf-8"), "Owner edit")
+        with self.assertRaisesRegex(ValueError, "does not save"):
+            self.generate("--setup --diagram --no-save", {ANALYSIS_NOTES: doc})
 
     def test_no_save_or_help_writes_nothing(self):
         snapshot = list(self.root.iterdir())
