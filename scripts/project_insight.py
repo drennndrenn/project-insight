@@ -7,12 +7,12 @@ import sys
 sys.dont_write_bytecode = True
 
 from artifacts import apply_output, publish
-from command import EXAMPLE, VERSION, parse
+from command import EXAMPLE, VERSION, RetiredOption, parse
 from components import describe, legacy_roots, plan_for, targets
 from ignore_output import protect_output
 from workspace import (
     DEFAULT_OUTPUT, MANIFEST, digest, file_digest, freshness, generated_path, git_state, inventory, json_bytes,
-    output_path, revision_pair, safe_join, save_lock, secret_guard, within, workspace,
+    output_path, safe_join, save_lock, secret_guard, within, workspace,
 )
 
 
@@ -40,8 +40,7 @@ def resolve_scope(root, output, parsed, components):
     scope = safe_join(root, identities[0]["path"], dot=True) if identities else path
     if identities and path.exists() and path != scope:
         raise ValueError("The scope matches both a component identifier and a different source path. Use the component source path.")
-    sections = set(parsed.get("sections", []))
-    if not scope.exists() and not (sections and sections <= {"compare", "changes"}):
+    if not scope.exists():
         raise ValueError("The requested --scope does not exist in the active workspace.")
     if generated_path(root, output, scope):
         raise ValueError("Choose a source scope outside generated output, caches and repository metadata.")
@@ -78,13 +77,13 @@ def inspect(payload, context):
     if transient:
         files = {}
     state = git_state(repo, root, output)
-    component_git, repos, pins = {}, {}, {}
+    component_git = {}
     for item in components:
         component_root = safe_join(root, item["path"], dot=True)
         component_repo = safe_join(root, item["git_root"], dot=True) if item.get("git_root") is not None else None
-        if component_repo and component_root.is_dir() and component_repo.is_dir():
-            repos[item["id"]] = component_repo
-        component_git[item["id"]] = git_state(repos.get(item["id"]), component_root, output)
+        if component_repo and (not component_root.is_dir() or not component_repo.is_dir()):
+            component_repo = None
+        component_git[item["id"]] = git_state(component_repo, component_root, output)
     if classification == "frontend-only":
         if len(component_git) == 1:
             component_git["system"] = next(iter(component_git.values()))
@@ -99,32 +98,13 @@ def inspect(payload, context):
     selected = [] if special or discovery else targets(root, scope, components, classification)
     if not special and not discovery and not selected:
         raise ValueError("The scope does not intersect a discovered component. Provide its reviewed component root.")
-    git_sections = set(parsed.get("sections", [])) & {"compare", "changes"}
-    if git_sections and not discovery:
-        suitable = False
-        for item in selected:
-            member_repos = [(key, repos[key]) for key in item.get("members", [item["id"]]) if key in repos]
-            if not member_repos:
-                item["unavailable_git"] = git_sections
-                limitations.append(f"{item['name']}: selected Git operations require a local repository.")
-                continue
-            suitable = True
-            if "compare" in git_sections:
-                for key, component_repo in member_repos:
-                    pins[key] = revision_pair(component_repo, options["compare"])
-        if not suitable:
-            if payload.get("components") is not None or payload.get("action") == "save":
-                raise ValueError("The requested Git analysis needs a Git repository within the selected workspace.")
-            limitations.append("Complete the workspace census to locate repositories for the requested Git analysis.")
-            selected = []
     plan, groups = plan_for(parsed, files, selected)
     legacy_system = classification not in {"unknown", "frontend-only"} and safe_join(output, "system").is_dir()
     if legacy_system:
         limitations.append("Existing system/ documentation is a legacy layout and was preserved.")
     context.update(
         scope=scope, git=state, component_git=component_git, components=components, classification=classification,
-        pins=[oid for pair in pins.values() for oid in pair],
-        comparison_commits_by_component=pins, plan=plan, component_plans=groups,
+        plan=plan, component_plans=groups,
         legacy_outputs=legacy, legacy_system=legacy_system, limitations=limitations,
         inventory=lambda: (data, files),
     )
@@ -150,13 +130,11 @@ def response(context, data, files):
                          "migrated manual (protected)" if file_digest(path) == meta["digest"] else "manually changed")
     if data:
         statuses[MANIFEST] = "metadata"
-    comparisons = context["comparison_commits_by_component"]
     return {
         "workspace": str(context["root"]), "scope_path": str(context["scope"]),
         "routing": context["routing"],
         "git_root": str(context["repo"]) if context["repo"] else None,
-        "output_path": str(output), "comparison_commits": next(iter(comparisons.values())) if len(comparisons) == 1 else [],
-        "comparison_commits_by_component": comparisons,
+        "output_path": str(output),
         "git": context["git"], "component_git": context["component_git"],
         "components": context["components"], "classification": context["classification"],
         "legacy_outputs": context["legacy_outputs"], "legacy_system": context["legacy_system"],
@@ -230,7 +208,8 @@ def main():
             secret_guard(message)
         except ValueError:
             message = "A required input contained sensitive material."
-        answer = {"ok": False, "error": message, "example": EXAMPLE}
+        example = error.example if isinstance(error, RetiredOption) else EXAMPLE
+        answer = {"ok": False, "error": message, "example": example}
         code = 2
     sys.stdout.buffer.write((json.dumps(answer, ensure_ascii=False) + "\n").encode())
     return code

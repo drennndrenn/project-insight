@@ -4,19 +4,29 @@ import re
 import unicodedata
 from pathlib import PureWindowsPath
 
-VERSION = "1.2.0"
+VERSION = "2.0.0"
 SKILL = "$project-insight"
 EXAMPLE = '$project-insight --data --type=dfd --level=1'
-STANDARD = dict(zip(
-    "overview architecture tools data database api workflow features structure deployment security "
-    "integrations users dependencies algorithms testing requirements limitations risks improve audit "
-    "setup onboarding handover glossary faq defense".split(),
-    "overview architecture technology-stack data-flow database api workflow features project-structure "
-    "deployment security integrations user-roles dependencies algorithms testing requirements limitations "
-    "risks recommendations audit setup onboarding handover glossary faq defense-questions".split(),
-))
+STANDARD = {
+    "overview": "overview", "architecture": "architecture", "tools": "technology-stack",
+    "data": "data-flow", "database": "database", "api": "api", "workflow": "workflow",
+    "features": "features", "structure": "project-structure", "deployment": "deployment",
+    "integrations": "integrations", "users": "user-roles", "dependencies": "dependencies",
+    "algorithms": "algorithms", "testing": "testing", "limitations": "limitations",
+    "setup": "setup", "onboarding": "onboarding", "handover": "handover",
+    "glossary": "glossary", "faq": "faq", "defense": "defense-questions",
+}
 DEFAULT = ["overview", "architecture", "tools", "data", "features", "structure"]
-ADVANCED = {"changes": "changes", "compare": "comparison", "verify": "verification"}
+ADVANCED = {"verify": "verification"}
+RETIRED = {
+    "audit": "$ultimate-qa audit",
+    "improve": "$ultimate-qa audit",
+    "risks": "$ultimate-qa audit",
+    "security": "$security-privacy-review",
+    "requirements": "$project-insight --features --workflow",
+    "changes": "$change-report working",
+    "compare": "$change-report --from main --to HEAD",
+}
 ANALYSIS_NOTES = "reports/analysis-notes.md"
 DIAGRAMS = {
     "architecture": ("system-context", "system-architecture"),
@@ -41,12 +51,17 @@ ENUMS = {
     "format": "mermaid drawio svg png", "audience": "developer client academic management handover",
     "depth": "basic standard deep", "direction": "TB LR BT RL",
 }
-VALUES = set(ENUMS) | {"type", "level", "scope", "focus", "exclude", "language", "output", "trace", "compare", "workspace"}
-FLAGS = set(STANDARD) | (set(ADVANCED) - {"compare"}) | MODES | SPECIAL | {
+VALUES = set(ENUMS) | {"type", "level", "scope", "focus", "exclude", "language", "output", "trace", "workspace"}
+FLAGS = set(STANDARD) | set(ADVANCED) | MODES | SPECIAL | {
     "all", "refresh", "no-save", "evidence", "keep-source", "dry-run",
 }
-REVISIONS = re.compile(r"[A-Za-z0-9@_][A-Za-z0-9@_./~^{}-]*\Z")
 RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in "123456789¹²³"}
+
+
+class RetiredOption(ValueError):
+    def __init__(self, key, prefix):
+        self.example = prefix + RETIRED[key][1:]
+        super().__init__(f"Option --{key} was retired in Project Insight 2.0. For example, use {self.example}.")
 
 
 def path_parts(value, *, pattern=False, dot=False):
@@ -111,6 +126,8 @@ def parse(command):
         if not token.startswith("--"):
             raise ValueError(f"Unexpected argument {token!r}. Quote values that contain spaces.")
         key, eq, value = token[2:].partition("=")
+        if key in RETIRED:
+            raise RetiredOption(key, words[0][0])
         if key in FLAGS and not eq:
             options[key] = True
             continue
@@ -163,10 +180,6 @@ def parse(command):
         ))
     if options.get("no-save") and "output" in options and not (options.get("verify") or options.get("refresh")):
         raise ValueError("--output sets a save destination. With --no-save use it only to read prior output for --verify or --refresh.")
-    if "compare" in options:
-        pair = options["compare"].split("..")
-        if len(pair) != 2 or not all(REVISIONS.fullmatch(ref) for ref in pair):
-            raise ValueError('--compare needs two local Git revisions, for example --compare="main..HEAD".')
     kind = options.get("type")
     if kind is not None and kind not in TYPES:
         raise ValueError(f"Unknown diagram type {kind!r}. Use --help for available types.")

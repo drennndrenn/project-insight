@@ -385,18 +385,6 @@ def source_path(root, output, relative, excludes):
     return path
 
 
-def revision_pair(repo, comparison):
-    if not repo:
-        raise ValueError("--compare needs a Git repository.")
-    result = []
-    for name in comparison.split(".."):
-        oid = git_text(repo, "rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}")
-        if not oid or not re.fullmatch(r"[a-f0-9]{40,64}", oid):
-            raise ValueError("A comparison revision did not resolve to a local Git commit.")
-        result.append(oid)
-    return result
-
-
 def git_state(repo, root, output=None):
     if repo is None:
         return {"revision": None, "dirty": None, "status_fingerprint": None}

@@ -16,7 +16,7 @@ from test_project_insight import DOC, GRAPH, png_fixture
 
 HELPER = Path(__file__).with_name("project_insight.py")
 REPORTS = {
-    "tools": "technology-stack.md", "improve": "recommendations.md",
+    "tools": "technology-stack.md", "features": "features.md",
     "limitations": "limitations.md", "users": "user-roles.md",
 }
 
@@ -133,7 +133,7 @@ class PersistentWorkspace(unittest.TestCase):
         tools = {path: entry for path, entry in first["files"].items() if path.endswith(REPORTS["tools"])}
         self.assertEqual(len(tools), 3)
         self.assertEqual(first["workspace"]["output"], "project-insight")
-        self.generate("--improve", portal)
+        self.generate("--features", portal)
         self.generate("--limitations", api, active_workspace=str(api))
         self.generate("--users")
         accumulated = self.manifest()
@@ -146,15 +146,15 @@ class PersistentWorkspace(unittest.TestCase):
                              set(REPORTS.values()))
             self.assertTrue((self.output / component / "diagrams/user-interactions.png").is_file())
 
-        options = '--improve --scope="admin_dashboard"'
+        options = '--features --scope="admin_dashboard"'
         other = {path: contents for path, contents in snapshot(self.output).items()
                  if path.startswith(("backend/", "user_app/")) or path in tools}
         # A later census uses a different name for the same source directory.
         renamed = {**self.components[1], "name": "dashboard"}
-        updated = self.generate(options, console, doc="# Revised recommendations\n", components=[renamed])
-        target = "admin_dashboard/reports/recommendations.md"
+        updated = self.generate(options, console, doc="# Revised features\n", components=[renamed])
+        target = "admin_dashboard/reports/features.md"
         self.assertEqual({path for path in updated["written"] if "/reports/" in path}, {target})
-        self.assertEqual((self.output / target).read_text(encoding="utf-8"), "# Revised recommendations\n")
+        self.assertEqual((self.output / target).read_text(encoding="utf-8"), "# Revised features\n")
         archive = [path for path in updated["archived"] if path.endswith(target)]
         self.assertEqual(len(archive), 1)
         self.assertEqual((self.output / archive[0]).read_text(encoding="utf-8"), DOC)
@@ -164,12 +164,11 @@ class PersistentWorkspace(unittest.TestCase):
         before_collision = snapshot(self.output)
         self.generate(options, console, failure="Protected manual or edited")
         self.assertEqual(snapshot(self.output), before_collision)
-        self.generate("--risks --audit", api)
         self.generate("--verify --scope=admin_dashboard", console)
-        self.generate("--changes --scope=backend", api)
-        self.generate("--compare=HEAD..HEAD --scope=backend", api)
-        comparison = self.manifest()["files"]["backend/reports/comparison.md"]
-        self.assertEqual(comparison["comparison_commits"]["backend"], [comparison["source_revisions"]["backend"]] * 2)
+        self.generate("--structure --scope=backend", api)
+        backend = self.manifest()["files"]["backend/reports/project-structure.md"]
+        head = subprocess.check_output(["git", "-C", str(api), "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(backend["source_revisions"]["backend"], head)
         self.generate('--trace="Staff records" --scope=admin_dashboard', console)
         self.assertTrue((self.output / "admin_dashboard/diagrams/traces/staff-records/flow.png").is_file())
         self.generate("--users --diagram --scope=admin_dashboard", console, fallback=True)
@@ -181,11 +180,11 @@ class PersistentWorkspace(unittest.TestCase):
         self.assert_links_exist()
 
     def test_combined_selectors_custom_output_and_list(self):
-        combined = "--tools --improve --limitations --users"
+        combined = "--tools --features --limitations --users"
         self.generate(combined, components=self.components)
         ordinary = self.manifest()
         self.generate("--tools --output=docs/review", components=self.components)
-        self.generate('--improve --output=docs/review --scope="admin_dashboard"', self.root / "apps/console")
+        self.generate('--features --output=docs/review --scope="admin_dashboard"', self.root / "apps/console")
         alternative = self.root / "docs/review"
         self.assertEqual(self.manifest(alternative)["workspace"]["output"], "docs/review")
         self.assertEqual(ordinary["workspace"]["id"], self.manifest(alternative)["workspace"]["id"])
@@ -193,7 +192,7 @@ class PersistentWorkspace(unittest.TestCase):
         self.assertEqual(Path(default_listing["output_path"]), self.output)
         self.assertEqual(set(default_listing["inventory"]), set(ordinary["generated_paths"]))
         scoped = self.call("resolve", "--refresh --scope=admin_dashboard")
-        self.assertEqual(set(scoped["plan"]), {"tools", "improve", "limitations", "users"})
+        self.assertEqual(set(scoped["plan"]), {"tools", "features", "limitations", "users"})
         for component in ("user_app", "admin_dashboard", "backend"):
             self.assertEqual({path.name for path in (self.output / component / "reports").iterdir()},
                              set(REPORTS.values()))
@@ -203,8 +202,8 @@ class PersistentWorkspace(unittest.TestCase):
         self.generate("--tools", components=self.components[:2])
         self.assertEqual(self.manifest()["classification"], "frontend-only")
         self.assertTrue((self.output / "system/reports/technology-stack.md").is_file())
-        planned = self.call("resolve", "--improve", self.root / "apps/console")
-        self.call("save", "--improve", self.root / "apps/console", workspace=str(self.root / "apps/console"),
+        planned = self.call("resolve", "--features", self.root / "apps/console")
+        self.call("save", "--features", self.root / "apps/console", workspace=str(self.root / "apps/console"),
                   routing=planned["routing"], failure="routing changed")
         self.assertEqual(set(self.root.rglob("project-insight")), {self.output})
 
@@ -213,14 +212,14 @@ class PersistentWorkspace(unittest.TestCase):
         parent = self.root / "apps"
         nested = {"path": "console", "name": "console", "kind": "frontend", "evidence": ["console/entry.js"]}
         self.generate("--tools", parent, workspace=str(parent), components=[nested])
-        self.call("resolve", "--improve", parent / "console", failure="Several Project Insight workspaces")
+        self.call("resolve", "--features", parent / "console", failure="Several Project Insight workspaces")
         manifest = self.output / "manifest.json"
         data = self.manifest()
         data["components"][0]["prefix"] = "../outside"
         manifest.write_text(json.dumps(data), encoding="utf-8")
         before = snapshot(self.root)
-        self.call("save", "--improve", failure="invalid component documentation path")
-        self.call("resolve", "--improve", parent / "portal", failure="unreadable Project Insight registry")
+        self.call("save", "--features", failure="invalid component documentation path")
+        self.call("resolve", "--features", parent / "portal", failure="unreadable Project Insight registry")
         self.assertEqual(snapshot(self.root), before)
 
     def test_unrelated_registry_does_not_claim_an_unregistered_project(self):
@@ -236,7 +235,7 @@ class PersistentWorkspace(unittest.TestCase):
         content = source.read_bytes()
         source.unlink()
         source.parent.rmdir()
-        self.generate("--improve")
+        self.generate("--features")
         source.parent.mkdir()
         source.write_bytes(content)
         result = self.call("resolve", "--users --scope=admin_dashboard", source.parent)
@@ -247,8 +246,8 @@ class PersistentWorkspace(unittest.TestCase):
     def test_registered_working_directory_precedes_an_outer_git_root(self):
         subprocess.run(["git", "init", "-q", str(self.fixture)], capture_output=True, check=True)
         self.generate("--tools", active_workspace=str(self.root), components=self.components)
-        self.generate("--improve")
-        self.assertTrue((self.output / "backend/reports/recommendations.md").is_file())
+        self.generate("--features")
+        self.assertTrue((self.output / "backend/reports/features.md").is_file())
         self.assertFalse((self.fixture / "project-insight").exists())
 
     def test_migration_preserves_legacy_ids_and_evidence_across_nested_components(self):

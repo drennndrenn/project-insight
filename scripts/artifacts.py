@@ -181,7 +181,7 @@ def eligible(plan, artifacts):
     return ownership, omissions, rendering, links
 
 
-def evidence_records(raw, run, artifacts, root, output, options, pins, head):
+def evidence_records(raw, run, artifacts, root, output, options, revisions):
     if not isinstance(raw, list):
         raise ValueError("Provide claim evidence as an array.")
     records = []
@@ -214,8 +214,8 @@ def evidence_records(raw, run, artifacts, root, output, options, pins, head):
                 for path in paths:
                     hashes[path][relative] = cache[relative][0]
             else:
-                if revision not in set(pins) | {head}:
-                    raise ValueError("Historical evidence requires an allowed pinned Git commit ID.")
+                if revision not in revisions:
+                    raise ValueError("Revision evidence requires a recorded workspace or component Git commit ID.")
         if "revision" in line and (relative is None or not isinstance(line["revision"], str)):
             raise ValueError("A historical revision requires a source path and a pinned commit ID.")
         if "lines" in line:
@@ -378,8 +378,7 @@ def publish(payload, context):
     run = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
     records, hashes = evidence_records(
         payload.get("evidence", []), run, raw, root, output, options,
-        [*context["pins"], *(entry["revision"] for entry in context["component_git"].values())],
-        state["revision"],
+        {state["revision"], *(entry["revision"] for entry in context["component_git"].values())},
     )
     changes = {relative: artifact_blob(relative, content, mode) for relative, content in raw.items()}
     fallback_to_primary = {detail["path"]: requested for requested, detail in rendering.items()
@@ -445,11 +444,6 @@ def publish(payload, context):
         }
         if "sections_by_component" in route:
             files[relative]["sections_by_component"] = covered
-        if any("compare" in sections for sections in covered.values()):
-            files[relative]["comparison_commits"] = {
-                member: pair for member, pair in context["comparison_commits_by_component"].items()
-                if member in members
-            }
         if not relative.endswith(".md"):
             suffix = Path(relative).suffix[1:]
             files[relative]["artifact_format"] = "mermaid" if suffix == "mmd" else suffix

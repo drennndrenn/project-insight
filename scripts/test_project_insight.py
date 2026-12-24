@@ -3,6 +3,7 @@
 import base64
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import struct
@@ -16,7 +17,7 @@ sys.dont_write_bytecode = True
 
 from command import ANALYSIS_NOTES, DEFAULT, DIAGRAMS, STANDARD, TYPES, parse, routes
 from project_insight import dispatch
-from workspace import save_lock
+from workspace import digest, save_lock
 
 README = "README.md"
 REPORT = "reports/data-flow.md"
@@ -45,7 +46,7 @@ def png_fixture():
 class Syntax(unittest.TestCase):
     def test_default_and_full_catalog(self):
         self.assertEqual(parse("$project-insight")["sections"], DEFAULT)
-        self.assertEqual(len(STANDARD), 27)
+        self.assertEqual(len(STANDARD), 22)
         self.assertEqual(set(routes(parse("$project-insight --all"), {})), set(STANDARD))
         for selector in STANDARD:
             route = routes(parse(f"$project-insight --{selector}"), {})[selector]
@@ -78,7 +79,7 @@ class Syntax(unittest.TestCase):
             "--output=a:stream", "--audience=expert", "--depth=fast", "--direction=up",
             "--data --level=2", "--data --type=c4", "--data --level=3", "--tools --type=erd",
             "--data --type=flowchart --level=1", "--help --all", "--list --version",
-            "--compare=HEAD...main", "--compare=--bad..HEAD",
+            "--trace", '--trace=""',
             "--tools --no-save --output=docs", "--format=svg --format=png",
         ]
         for args in invalid:
@@ -89,8 +90,28 @@ class Syntax(unittest.TestCase):
         for flag in ("--help", "--version"):
             response = dispatch({"action": "resolve", "command": f"$project-insight {flag}"})
             self.assertEqual(response["special"], flag[2:])
+            self.assertEqual(response["version"], "2.0.0")
         meta = Path(__file__).resolve().parents[1] / "agents" / "openai.yaml"
         self.assertIn("allow_implicit_invocation: false", meta.read_text(encoding="utf-8"))
+
+    def test_retired_options_return_replacement_before_workspace_resolution(self):
+        cases = {
+            "--audit": "$ultimate-qa audit", "--improve": "$ultimate-qa audit",
+            "--risks": "$ultimate-qa audit", "--security": "$security-privacy-review",
+            "--requirements": "$project-insight --features --workflow",
+            "--changes": "$change-report working", "--compare=HEAD..HEAD": "$change-report --from main --to HEAD",
+        }
+        for flag, replacement in cases.items():
+            with self.subTest(flag=flag):
+                with self.assertRaisesRegex(ValueError, "was retired.*" + re.escape(replacement)):
+                    dispatch({"action": "resolve", "command": f"$project-insight --all {flag}"})
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).with_name("project_insight.py"))],
+            input=json.dumps({"action": "resolve", "command": "/project-insight --compare HEAD..HEAD"}).encode(),
+            capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["example"], "/change-report --from main --to HEAD")
 
 
 class Files(unittest.TestCase):
@@ -289,8 +310,37 @@ class Files(unittest.TestCase):
         self.assertEqual(manifest["files"][REPORT]["verification"], "stale")
         self.assertEqual(self.call("resolve", "--list")["inventory"][REPORT], "stale")
 
+    def test_refresh_and_verify_preserve_retired_artifacts(self):
+        self.generate("--tools --diagram", {ANALYSIS_NOTES: DOC})
+        manifest_path = self.output / "manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        notes = manifest["files"][ANALYSIS_NOTES]
+        notes["sections_by_component"][next(iter(notes["sections_by_component"]))].append("risks")
+        comparison = "reports/comparison.md"
+        comparison_bytes = b"# Earlier comparison\n"
+        (self.output / comparison).write_bytes(comparison_bytes)
+        old_metadata = {key: value for key, value in notes.items() if key != "sections_by_component"}
+        manifest["files"][comparison] = {
+            **old_metadata, "section": "compare", "digest": digest(comparison_bytes),
+            "comparison_commits": {"project": ["a" * 40, "b" * 40]},
+            "git": self.call("resolve", "--list")["git"],
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        self.assertEqual(self.call("resolve", "--list")["inventory"][comparison], "generated; verification pending")
+        refreshed = self.call("resolve", "--refresh --diagram")["plan"]
+        self.assertEqual(set(refreshed), {"tools"})
+        saved = self.generate("--refresh --diagram", {ANALYSIS_NOTES: "# Refreshed technology stack\n"})
+        archived_notes = next(path for path in saved["archived"] if path.endswith(ANALYSIS_NOTES))
+        self.assertEqual((self.output / archived_notes).read_text(encoding="utf-8"), DOC)
+        self.generate("--verify", {"reports/verification.md": DOC}, verification={comparison: "inconclusive"})
+        self.assertEqual((self.output / comparison).read_bytes(), comparison_bytes)
+        metadata = json.loads(manifest_path.read_bytes())["files"][comparison]
+        self.assertEqual(metadata["comparison_commits"], manifest["files"][comparison]["comparison_commits"])
+        self.assertEqual(self.call("resolve", "--list")["inventory"][comparison], "inconclusive")
+
     @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
-    def test_monorepo_git_pins_status_and_boundary(self):
+    def test_monorepo_git_status_and_boundary(self):
         def git(*args):
             result = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, check=True)
             return result.stdout.decode().strip()
@@ -301,12 +351,10 @@ class Files(unittest.TestCase):
         head = git("rev-parse", "HEAD")
         module = self.root / "apps" / "api"
         module.mkdir(parents=True)
-        reply = dispatch({"action": "resolve", "command": "$project-insight --compare=HEAD..HEAD",
+        reply = dispatch({"action": "resolve", "command": "$project-insight --tools",
                           "cwd": str(module)})
-        self.assertEqual(reply["comparison_commits"], [head, head])
+        self.assertEqual(reply["git"]["revision"], head)
         self.assertEqual(Path(reply["output_path"]), self.output)
-        with self.assertRaisesRegex(ValueError, "did not resolve"):
-            self.call("resolve", "--compare=missing..HEAD")
         self.generate("--tools", {TOOLS: DOC})
         self.generate("--data --text --output=docs/insight", {REPORT: DOC})
         self.assertEqual(self.call("resolve", "--list")["inventory"][TOOLS], "generated; verification pending")
@@ -542,12 +590,10 @@ class ComponentWorkspace(unittest.TestCase):
         self.assertFalse((a / "docs").exists())
         self.assertFalse((b / "project-insight").exists())
         self.assertFalse((output / "system").exists())
-        initial = dispatch({"action": "resolve", "command": "$project-insight --changes",
-                            "cwd": str(a), "active_workspace": str(self.root)})
-        self.assertEqual(Path(initial["workspace"]), self.root)
-        self.assertFalse(initial["plan"])
-        git_plan = self.call("resolve", "--changes", **context)
-        self.assertEqual(set(git_plan["component_plans"]), {"portal", *duplicate_ids})
+        scopes = self.call("resolve", "--structure", **context)
+        self.assertEqual(Path(scopes["workspace"]), self.root)
+        self.assertEqual(set(scopes["component_plans"]), {"portal", *duplicate_ids})
+        self.assertEqual(set(scopes["component_git"]), set(scopes["component_plans"]))
 
     def test_explicit_formats_and_keep_source_conflicts(self):
         self.component("apps/portal", "frontend")

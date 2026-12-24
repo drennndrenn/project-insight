@@ -129,18 +129,12 @@ def plan_for(parsed, files, selected):
         own = {rel.removeprefix(base + "/") if base else rel: meta
                for rel, meta in files.items()
                if (base and rel.startswith(base + "/")) or (not base and meta.get("component") in {None, item["id"]})}
-        command = parsed
-        if "unavailable_git" in item:
-            sections = [s for s in parsed["sections"] if s not in item["unavailable_git"]]
-            if not sections:
-                continue
-            command = {**parsed, "sections": sections}
         prior_note_sections = [
             section
             for meta in files.values()
             for section in meta.get("sections_by_component", {}).get(item["id"], [])
-        ] if not command["sections"] else ()
-        plan = routes(command, own, prior_note_sections)
+        ] if not parsed["sections"] else ()
+        plan = routes(parsed, own, prior_note_sections)
         for route in plan.values():
             if route["report"] and route["report"] != ANALYSIS_NOTES:
                 route["report"] = prefix(base, route["report"])

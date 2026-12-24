@@ -2,11 +2,23 @@
 
 Start with `$project-insight` in Codex or `/project-insight` in Claude Code. In Gemini CLI, ask to use Project Insight and include the options in the prompt. Use any order, combine compatible selectors, and quote values with spaces. Options with values accept `--key=value` or `--key value`. Repeated selectors deduplicate. Repeat `--exclude` as needed. Invalid commands return an error and corrected example before analysis.
 
+## Quick start
+
+| Question | Read-only prompt |
+| --- | --- |
+| What is the project for? | `$project-insight --overview --text --no-save` |
+| Which components run it? | `$project-insight --architecture --text --no-save` |
+| What data moves through it? | `$project-insight --data --text --no-save` |
+| What code runs for a file upload? | `$project-insight --trace="File upload" --text --no-save` |
+| What technologies does it use? | `$project-insight --tools --table --no-save` |
+
+`--data` follows information across the system. `--workflow` follows the actors, decisions, and states of a process. `--trace` follows the code for a named feature, process, or function. Without `--scope`, trace searches for the target across the resolved workspace. Use `--scope` with a workspace-relative file, directory, or component ID to narrow the starting point. [Trace procedure](advanced-analysis.md#trace)
+
 Defaults are overview, architecture, tools, data, features and structure. Audience is developer, depth standard, output both, diagrams PNG, direction TB, scope the active workspace and language English. Evidence and static source inspection are required. Results save to one `project-insight/` directory at the workspace root.
 
 ## Output locations
 
-Every saving command adds to the workspace-level registry and index. Run `--tools`, `--improve`, `--limitations`, and `--users` in separate conversations and the reports accumulate under each applicable component. Regenerating a report archives its previous managed version. Registered components keep their IDs when a later session starts inside their source directory or Git repository.
+Every saving command adds to the workspace-level registry and index. Run `--tools`, `--limitations`, and `--users` in separate conversations and the reports accumulate under each applicable component. Regenerating a report archives its previous managed version. Registered components keep their IDs when a later session starts inside their source directory or Git repository.
 
 The skill classifies the workspace before applying scope. Frontend-only workspaces use `project-insight/system/`. Workspaces with backend services use registered component folders, such as `project-insight/web/` and `project-insight/api/`. A single backend uses its own component folder. Unknown workspaces use discovered component identities or flat single-project routes when no reliable grouping exists. Layout is automatic, and `--layout` is unsupported.
 
@@ -26,33 +38,38 @@ Paths below are relative to the selected component folder or single-project outp
 | --features | Capabilities and implementation status | features.md | |
 | --structure | First-party directories, modules and entry points | project-structure.md | |
 | --deployment | Build, infrastructure, CI/CD, and runtime | deployment.md | deployment.png |
-| --security | Static defensive assessment and trust boundaries | security.md | |
 | --integrations | External services, data exchange, failures | integrations.md | |
 | --users | Roles, interactions, permissions and matrix | user-roles.md | user-interactions.png |
 | --dependencies | Direct, transitive and internal relationships | dependencies.md | dependencies.png |
 | --algorithms | Processing, decision rules, ML/inference | algorithms.md | algorithms.png |
-| --testing | Test framework, cases, results and gaps | testing.md | |
-| --requirements | Observable functional and nonfunctional requirements | requirements.md | |
-| --limitations | Confirmed constraints and potential concerns | limitations.md | |
-| --risks | Impact, severity, uncertainty and mitigation | risks.md | |
-| --improve | Prioritized recommendations and trade-offs | recommendations.md | |
-| --audit | Consolidated architecture and technical report | audit.md | |
+| --testing | Test framework, cases and known results | testing.md | |
+| --limitations | Observed constraints and unsupported cases | limitations.md | |
 | --setup | Prerequisites, variables and documented commands | setup.md | |
 | --onboarding | Developer orientation and reading order | onboarding.md | |
 | --handover | Ownership, configuration, operations and maintenance | handover.md | |
 | --glossary | Project-specific names and terms | glossary.md | |
 | --faq | Evidence-backed project questions and answers | faq.md | |
 | --defense | Technical and academic defense questions and answers | defense-questions.md | |
-| --all | All 27 standard selectors above | All standard reports | All applicable standard diagrams |
+| --all | All 22 standard sections above | All standard reports | All applicable standard diagrams |
 
 | Targeted selector | Meaning and destination |
 | --- | --- |
-| --trace="Feature or process" | Follow the named implementation. `traces/<slug>/report.md` and applicable `diagrams/traces/<slug>/flow.png`. |
-| --changes | Staged, unstaged and relevant untracked changes. reports/changes.md. Requires Git. |
-| --compare="revisionA..revisionB" | Compare two local Git commits within a repository. Scope to a component when needed to disambiguate revisions. reports/comparison.md. |
+| --trace="Feature, process, or function" | Follow the named implementation. `traces/<slug>/report.md` and applicable `diagrams/traces/<slug>/flow.png`. |
 | --verify | Compare prior documentation and diagrams against current source without rewriting them. reports/verification.md. |
 
-All does not select targeted or Git routes. Combine them explicitly when required.
+Select `--trace` or `--verify` explicitly, including when used with `--all`.
+
+## Command changes in version 2.0
+
+| Retired option | What to use |
+| --- | --- |
+| `--requirements` | `$project-insight --features --workflow` for existing behavior or `$request-review` for proposed requirements |
+| `--changes` | `$change-report working` |
+| `--compare="main..HEAD"` | `$change-report --from main --to HEAD` |
+| `--audit`, `--improve`, `--risks` | `$ultimate-qa audit` |
+| `--security` | `$security-privacy-review` |
+
+`--list` and `--verify` still read existing artifacts. `--refresh` regenerates supported sections. If a shared report is replaced, its previous version is archived with the usual preservation rules.
 
 ## Output and diagram options
 
@@ -96,7 +113,7 @@ Select at most one output mode. Text and table reject diagram modifiers. An expl
 | --audience=VALUE | developer, client, academic, management, handover |
 | --depth=VALUE | basic, standard, deep |
 | --workspace="path" | Explicit workspace root. Accepts an absolute path or a path relative to the working directory. |
-| --scope="relative/path" | Workspace-relative source path or registered component ID. Dependencies outside scope may be identified when needed. |
+| --scope="relative/path" | Workspace-relative source path or registered component ID. For traces, narrow the starting point and follow necessary calls inside the workspace. |
 | --focus="subject" | Prioritize the named component, entity or process |
 | --exclude="path-or-pattern" | Relative path or glob. Repeat as needed. Bare patterns match a path component. Double star spans directories. |
 | --language="language" | Documentation language. Preserve source identifiers and technology names. |
@@ -118,7 +135,7 @@ The root has one `README.md` and one `manifest.json`. Components keep their own 
 $project-insight
 $project-insight --all
 $project-insight --tools
-$project-insight --improve --scope="admin_dashboard"
+$project-insight --features --scope="admin_dashboard"
 $project-insight --data
 $project-insight --architecture --data --tools
 $project-insight --architecture --diagram --audience=client
@@ -130,15 +147,13 @@ $project-insight --data --type=dfd --level=2 --focus="Synchronization"
 $project-insight --database --diagram --format=drawio
 $project-insight --tools --table
 $project-insight --trace="User authentication" --depth=deep --evidence
+$project-insight --trace="upload_file" --scope="apps/api/uploads.py" --text --no-save
 $project-insight --trace="Offline data synchronization"
 $project-insight --trace="Object detection"
 $project-insight --architecture --scope="backend"
 $project-insight --all --audience=academic
-$project-insight --security --risks --improve
 $project-insight --defense --audience=academic
-$project-insight --changes
-$project-insight --compare="main..HEAD"
-$project-insight --verify
+$project-insight --verify --no-save
 $project-insight --data --refresh
 $project-insight --tools --no-save
 $project-insight --all --output="docs/system-analysis"

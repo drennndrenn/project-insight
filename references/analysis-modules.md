@@ -8,39 +8,19 @@ Identify purpose, users, problem, scope, capabilities and system characteristics
 
 ## Features
 
-Identify user and admin features via reachable entry points, role gates, flags and handlers. Explain purpose, components, dependencies and evidence. Use implemented, partial, planned, disabled or unknown only when supported. Planned requires an explicit roadmap or equivalent evidence.
+Identify user and admin features via reachable entry points, role gates, flags and handlers. Explain the purpose, components, dependencies, and observable rules each feature enforces. Use implemented, partial, planned, disabled or unknown only when supported. Planned requires an explicit roadmap or equivalent evidence.
 
 ## Structure
 
 Explain first-party directory and package responsibilities, important config, entry points and cross-module relationships. Skip generated products and large irrelevant trees.
 
-## Security
-
-Inspect static auth, authorization, sessions, access controls, validation, encryption, secret handling, data handling and trust boundaries. Explicitly state uncertainty about execution, environment controls and exploitability. Report defensive findings and mitigation without exploit instructions or reproduction. See safety rules.
-
 ## Testing
 
-Describe frameworks, configuration, test locations, cases, behavior exercised and observable gaps. Distinguish tests defined, tests run with independently available results, and tests whose execution is unknown. Use coverage figures only from measured coverage. Keep static inspection read-only.
-
-## Requirements
-
-Assign stable FR-001 and NFR-001 style IDs to observable needs. Identify documented or implementation-inferred requirements, evidence and status. Avoid treating unstated performance, legal or service goals as requirements.
+Describe frameworks, configuration, test locations, cases and behavior exercised. Distinguish tests defined, tests run with independently available results, and tests whose execution is unknown. Use coverage figures only from measured coverage. Keep static inspection read-only.
 
 ## Limitations
 
-Distinguish confirmed constraints, unsupported cases and incomplete functionality from potential concerns requiring more evidence. Note boundary and operational impact.
-
-## Risks
-
-Connect evidence to possible impact, severity rationale, uncertainty and mitigation. Consider operations, security, reliability, scaling, maintainability and dependencies where relevant.
-
-## Improve
-
-Prioritize recommendations with expected benefit, complexity, prerequisites, ownership and trade-offs. Derive each from an observed finding and avoid implementing changes.
-
-## Audit
-
-Produce one architectural and technical review with synthesized findings across architecture, dependencies, security, testing, limitations and risks. Include impact and evidence and report gaps in inspection. Do not emit supporting reports unless independently selected.
+Describe evidenced constraints, unsupported cases and incomplete functionality. Explain where the constraint applies and how it affects current behavior. Label unresolved behavior as unknown.
 
 ## Setup
 
@@ -64,4 +44,4 @@ Ask and answer meaningful questions about architecture, features, technologies, 
 
 ## Defense
 
-Give academic and technical questions with answers grounded in architecture, documented decisions, methodologies, algorithms, choices, implementation, testing, limitations and improvements. If rationale is undocumented, distinguish an evidence-based trade-off from actual author intent. Do not invent research methods, evaluations or experimental findings.
+Give academic and technical questions with answers grounded in architecture, documented decisions, methodologies, algorithms, implementation, testing and observed limitations. Attribute design rationale to its source and label evidence-based interpretations as inference. Do not invent research methods, evaluations or experimental findings.
